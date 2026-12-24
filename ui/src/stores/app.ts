@@ -1,14 +1,24 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import {
+  ipcAcceptTransfer,
+  ipcCancelTransfer,
   ipcGetProfile,
   ipcListMessages,
   ipcListPeers,
+  ipcOpenDownloadDir,
+  ipcPickFiles,
+  ipcRejectTransfer,
   ipcRequestPair,
   ipcRespondPair,
+  ipcSendFiles,
   ipcSendText,
+  ipcSubscribeCoreEvents,
+  ipcSubscribeTransferProgress,
   ipcUpdateNickname,
   isTauriRuntime,
+  type CoreEvent,
+  type TransferProgressPayload,
 } from '@/lib/ipc'
 import type {
   ChatMessage,
@@ -47,21 +57,7 @@ export const useAppStore = defineStore('app', () => {
   const searchQuery = ref('')
   const selectedPeerId = ref<string | null>(null)
   const messagesByPeer = ref<Record<string, ChatMessage[]>>({})
-  const transfers = ref<TransferTask[]>([
-    {
-      task_id: 'task-demo-1',
-      peer_id: 'peer-mac-studio',
-      peer_name: '林工的 MacBook Pro',
-      direction: 'receive',
-      file_name: 'design-tokens-v3.zip',
-      item_count: 1,
-      bytes_done: 48 * 1024 * 1024,
-      total_bytes: 48 * 1024 * 1024,
-      speed_bps: 0,
-      status: 'completed',
-      created_at_ms: Date.now() - 580_000,
-    },
-  ])
+  const transfers = ref<TransferTask[]>([])
 
   const transferDrawerOpen = ref(true)
   const settingsOpen = ref(false)
@@ -110,10 +106,128 @@ export const useAppStore = defineStore('app', () => {
     applyTheme(theme.value === 'dark' ? 'light' : 'dark')
   }
 
+  function upsertPeer(incoming: PeerInfo) {
+    const idx = peers.value.findIndex((p) => p.endpoint_id === incoming.endpoint_id)
+    if (idx >= 0) {
+      peers.value[idx] = incoming
+    } else {
+      peers.value.push(incoming)
+      if (!selectedPeerId.value) {
+        void selectPeer(incoming.endpoint_id)
+      }
+    }
+  }
+
+  function handleCoreEvent(event: CoreEvent) {
+    switch (event.type) {
+      case 'peer_discovered':
+      case 'peer_updated':
+        upsertPeer(event.payload)
+        break
+      case 'peer_offline': {
+        const peer = peers.value.find((p) => p.endpoint_id === event.payload.endpoint_id)
+        if (peer) peer.online = false
+        break
+      }
+      case 'pair_requested':
+        activeChallenge.value = event.payload
+        break
+      case 'pair_updated': {
+        const peer = peers.value.find((p) => p.endpoint_id === event.payload.endpoint_id)
+        if (peer) peer.trust_state = event.payload.trust_state
+        break
+      }
+      case 'message_received': {
+        const msg = event.payload
+        if (!messagesByPeer.value[msg.peer_id]) {
+          messagesByPeer.value[msg.peer_id] = []
+        }
+        if (!messagesByPeer.value[msg.peer_id].some((m) => m.msg_id === msg.msg_id)) {
+          messagesByPeer.value[msg.peer_id].push(msg)
+        }
+        break
+      }
+      case 'message_ack': {
+        const list = messagesByPeer.value[event.payload.peer_id]
+        const found = list?.find((m) => m.msg_id === event.payload.msg_id)
+        if (found) found.status = event.payload.status
+        break
+      }
+      case 'transfer_offered': {
+        const p = event.payload
+        if (!transfers.value.some((t) => t.task_id === p.task_id)) {
+          transfers.value.unshift({
+            task_id: p.task_id,
+            peer_id: p.peer_id,
+            peer_name: p.peer_name,
+            direction: p.direction,
+            file_name: p.file_name,
+            item_count: p.item_count,
+            bytes_done: 0,
+            total_bytes: p.total_bytes,
+            speed_bps: 0,
+            status: 'offered',
+            created_at_ms: Date.now(),
+          })
+          transferDrawerOpen.value = true
+        }
+        break
+      }
+    }
+  }
+
+  function handleTransferProgress(p: TransferProgressPayload) {
+    const existing = transfers.value.find((t) => t.task_id === p.task_id)
+    if (existing) {
+      existing.bytes_done = p.bytes_done
+      existing.total_bytes = p.total_bytes
+      existing.speed_bps = p.speed_bps
+      existing.status = p.status
+    } else {
+      const peerName =
+        peers.value.find((peer) => peer.endpoint_id === p.peer_id)?.nickname ?? '局域网设备'
+      transfers.value.unshift({
+        task_id: p.task_id,
+        peer_id: p.peer_id,
+        peer_name: peerName,
+        direction: p.direction,
+        file_name: p.file_name,
+        item_count: 1,
+        bytes_done: p.bytes_done,
+        total_bytes: p.total_bytes,
+        speed_bps: p.speed_bps,
+        status: p.status,
+        created_at_ms: Date.now(),
+      })
+    }
+  }
+
   async function init() {
     applyTheme(theme.value)
     profile.value = await ipcGetProfile()
     peers.value = await ipcListPeers()
+
+    if (!inTauri.value) {
+      transfers.value = [
+        {
+          task_id: 'task-demo-1',
+          peer_id: 'peer-mac-studio',
+          peer_name: '林工的 MacBook Pro',
+          direction: 'receive',
+          file_name: 'design-tokens-v3.zip',
+          item_count: 1,
+          bytes_done: 48 * 1024 * 1024,
+          total_bytes: 48 * 1024 * 1024,
+          speed_bps: 0,
+          status: 'completed',
+          created_at_ms: Date.now() - 580_000,
+        },
+      ]
+    } else {
+      await ipcSubscribeCoreEvents(handleCoreEvent)
+      await ipcSubscribeTransferProgress(handleTransferProgress)
+    }
+
     if (peers.value.length > 0 && !selectedPeerId.value) {
       await selectPeer(peers.value[0].endpoint_id)
     }
@@ -133,9 +247,13 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function startPair(peer: PeerInfo) {
-    const challenge = await ipcRequestPair(peer)
-    peer.trust_state = 'pendingoutgoing'
-    activeChallenge.value = challenge
+    try {
+      const challenge = await ipcRequestPair(peer)
+      peer.trust_state = 'pendingoutgoing'
+      activeChallenge.value = challenge
+    } catch (err) {
+      console.error('pair request failed', err)
+    }
   }
 
   async function confirmPair(accept: boolean) {
@@ -166,6 +284,22 @@ export const useAppStore = defineStore('app', () => {
       messagesByPeer.value[peerId] = []
     }
     messagesByPeer.value[peerId].push(msg)
+  }
+
+  async function pickAndSendFilesNative() {
+    const peer = selectedPeer.value
+    if (!peer || !inTauri.value) return
+    const paths = await ipcPickFiles()
+    if (paths.length === 0) return
+    await sendFilePathsNative(paths)
+  }
+
+  async function sendFilePathsNative(paths: string[]) {
+    const peer = selectedPeer.value
+    if (!peer || paths.length === 0 || !inTauri.value) return
+    const initial = await ipcSendFiles(peer.endpoint_id, paths)
+    handleTransferProgress(initial)
+    transferDrawerOpen.value = true
   }
 
   function queueFileTransfer(files: Array<{ name: string; size: number }>) {
@@ -231,12 +365,32 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  function cancelTransfer(taskId: string) {
+  async function acceptTransfer(taskId: string) {
+    await ipcAcceptTransfer(taskId)
+    const t = transfers.value.find((item) => item.task_id === taskId)
+    if (t) t.status = 'transferring'
+  }
+
+  async function rejectTransfer(taskId: string) {
+    await ipcRejectTransfer(taskId)
+    const t = transfers.value.find((item) => item.task_id === taskId)
+    if (t) {
+      t.status = 'rejected'
+      t.speed_bps = 0
+    }
+  }
+
+  async function cancelTransfer(taskId: string) {
+    await ipcCancelTransfer(taskId)
     const t = transfers.value.find((item) => item.task_id === taskId)
     if (t && (t.status === 'transferring' || t.status === 'offered' || t.status === 'pending')) {
       t.status = 'cancelled'
       t.speed_bps = 0
     }
+  }
+
+  async function openDownloadDir() {
+    await ipcOpenDownloadDir()
   }
 
   function clearCompletedTransfers() {
@@ -273,8 +427,13 @@ export const useAppStore = defineStore('app', () => {
     confirmPair,
     unpairPeer,
     sendText,
+    pickAndSendFilesNative,
+    sendFilePathsNative,
     queueFileTransfer,
+    acceptTransfer,
+    rejectTransfer,
     cancelTransfer,
+    openDownloadDir,
     clearCompletedTransfers,
   }
 })

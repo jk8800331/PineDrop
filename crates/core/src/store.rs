@@ -16,7 +16,7 @@ pub struct StoredMessage {
     pub reply_to: Option<String>,
 }
 
-/// SQLite-backed persistence for trusted peers, chat history, and resumable transfers.
+/// SQLite-backed persistence for trusted peers, chat history, settings, and resumable transfers.
 #[derive(Clone)]
 pub struct LocalStore {
     pool: SqlitePool,
@@ -76,6 +76,29 @@ impl LocalStore {
             );
             "#,
         )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = ?1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO settings (key, value) VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+        )
+        .bind(key)
+        .bind(value)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -159,6 +182,16 @@ impl LocalStore {
         .bind(&msg.reply_to)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn update_message_status(&self, msg_id: &str, status: AckStatus) -> Result<()> {
+        let status_str = serde_json::to_string(&status)?.trim_matches('"').to_string();
+        sqlx::query("UPDATE messages SET status = ?1 WHERE msg_id = ?2")
+            .bind(status_str)
+            .bind(msg_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

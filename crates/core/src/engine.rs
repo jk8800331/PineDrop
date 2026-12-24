@@ -1,27 +1,55 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
-use lan_im_proto::{short_fingerprint, PeerInfo, TransferStatus, TrustState};
+use anyhow::{Context, Result};
+use lan_im_proto::{
+    derive_sas_code, short_fingerprint, AckStatus, ControlFrame, DiscoveryBeacon, FileOfferItem,
+    FileStreamHeader, PeerInfo, TransferStatus, TrustState, ALPN_CTRL, ALPN_FILE,
+    DEFAULT_CHUNK_SIZE, DISCOVERY_MAGIC,
+};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::config::{current_os, AppConfig, LocalProfile};
-use crate::network::NetworkNode;
+use crate::network::{
+    bind_discovery_socket, parse_beacon, read_ctrl_frame, read_file_header, send_beacon,
+    write_ctrl_frame, write_file_header, IrohNode,
+};
 use crate::pairing::PairingChallenge;
 use crate::store::{LocalStore, StoredMessage};
+use crate::transfer::{hash_file_blake3, part_file_path, resolve_safe_target, total_offer_bytes};
+
+const PEER_OFFLINE_TIMEOUT_MS: i64 = 12_000;
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 
 /// Throttled (~100 ms) progress snapshot pushed to the UI via Tauri Channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferProgress {
     pub task_id: String,
     pub peer_id: String,
+    pub file_name: String,
+    pub direction: String,
     pub bytes_done: u64,
     pub total_bytes: u64,
     pub speed_bps: u64,
     pub status: TransferStatus,
+}
+
+/// Offered incoming or outgoing transfer metadata tracked in memory.
+#[derive(Debug, Clone)]
+pub struct TransferEntry {
+    pub task_id: String,
+    pub peer_id: String,
+    pub direction: String,
+    pub items: Vec<FileOfferItem>,
+    pub local_paths: Vec<PathBuf>,
+    pub total_bytes: u64,
+    pub cancelled: bool,
 }
 
 /// Discrete domain events emitted from the core engine to the UI shell.
@@ -34,6 +62,16 @@ pub enum CoreEvent {
     PairRequested(PairingChallenge),
     PairUpdated { endpoint_id: String, trust_state: TrustState },
     MessageReceived(StoredMessage),
+    MessageAck { msg_id: String, peer_id: String, status: AckStatus },
+    TransferOffered {
+        task_id: String,
+        peer_id: String,
+        peer_name: String,
+        file_name: String,
+        item_count: usize,
+        total_bytes: u64,
+        direction: String,
+    },
     TransferProgress(TransferProgress),
 }
 
@@ -43,21 +81,33 @@ pub struct CoreEngine {
     profile: Arc<RwLock<LocalProfile>>,
     config: Arc<RwLock<AppConfig>>,
     peers: Arc<RwLock<HashMap<String, PeerInfo>>>,
+    peer_addrs: Arc<RwLock<HashMap<String, SocketAddr>>>,
+    transfers: Arc<RwLock<HashMap<String, TransferEntry>>>,
     store: LocalStore,
-    _network: Arc<NetworkNode>,
+    node: IrohNode,
     events: broadcast::Sender<CoreEvent>,
 }
 
 impl CoreEngine {
-    pub async fn init(config: AppConfig) -> Result<Self> {
+    pub async fn init(mut config: AppConfig) -> Result<Self> {
         let data_dir = AppConfig::data_dir();
         let db_path = data_dir.join("pinedrop.db");
         let store = LocalStore::open(&db_path).await?;
 
-        let endpoint_id = load_or_create_node_id(&data_dir).await?;
-        let fingerprint = short_fingerprint(&endpoint_id);
+        // Restore persisted nickname if previously customized.
+        if let Ok(Some(saved_nick)) = store.get_setting("nickname").await {
+            if !saved_nick.trim().is_empty() {
+                config.nickname = saved_nick;
+            }
+        }
+        if let Ok(Some(saved_auto)) = store.get_setting("auto_accept_from_trusted").await {
+            config.auto_accept_from_trusted = saved_auto == "true";
+        }
+
+        let node = IrohNode::bind(&data_dir, config.relay.clone()).await?;
+        let fingerprint = short_fingerprint(&node.endpoint_id);
         let profile = LocalProfile {
-            endpoint_id: endpoint_id.clone(),
+            endpoint_id: node.endpoint_id.clone(),
             nickname: config.nickname.clone(),
             os: current_os(),
             fingerprint,
@@ -69,17 +119,630 @@ impl CoreEngine {
             peer_map.insert(peer.endpoint_id.clone(), peer);
         }
 
-        let (events, _) = broadcast::channel(256);
-        let network = Arc::new(NetworkNode::new(endpoint_id, config.relay.clone()));
+        let (events, _) = broadcast::channel(512);
 
-        Ok(Self {
+        let engine = Self {
             profile: Arc::new(RwLock::new(profile)),
             config: Arc::new(RwLock::new(config)),
             peers: Arc::new(RwLock::new(peer_map)),
+            peer_addrs: Arc::new(RwLock::new(HashMap::new())),
+            transfers: Arc::new(RwLock::new(HashMap::new())),
             store,
-            _network: network,
+            node,
             events,
-        })
+        };
+
+        engine.spawn_background_tasks();
+        Ok(engine)
+    }
+
+    fn spawn_background_tasks(&self) {
+        // 1. Incoming `iroh` QUIC connections loop (`ALPN_CTRL` + `ALPN_FILE`).
+        let accept_engine = self.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accept_engine.node.endpoint.accept().await {
+                let eng = accept_engine.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = eng.handle_incoming(incoming).await {
+                        tracing::debug!(?err, "incoming connection ended with error");
+                    }
+                });
+            }
+        });
+
+        // 2. UDP LAN discovery beacon broadcaster + receiver + offline sweeper.
+        match bind_discovery_socket() {
+            Ok(sock) => {
+                let sock = Arc::new(sock);
+
+                let tx_sock = sock.clone();
+                let tx_engine = self.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(2));
+                    loop {
+                        interval.tick().await;
+                        let profile = tx_engine.profile.read().await.clone();
+                        let beacon = DiscoveryBeacon {
+                            magic: DISCOVERY_MAGIC.to_string(),
+                            endpoint_id: profile.endpoint_id,
+                            nickname: profile.nickname,
+                            os: profile.os,
+                            quic_port: tx_engine.node.quic_port,
+                            ts_ms: now_epoch_ms(),
+                        };
+                        send_beacon(&tx_sock, &beacon).await;
+                    }
+                });
+
+                let rx_sock = sock;
+                let rx_engine = self.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match rx_sock.recv_from(&mut buf).await {
+                            Ok((len, from)) => {
+                                if let Some(discovered) = parse_beacon(&buf[..len], from) {
+                                    rx_engine.on_beacon_received(discovered).await;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(?err, "UDP discovery recv error");
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::warn!(?err, "could not bind UDP discovery socket; LAN auto-discovery disabled");
+            }
+        }
+
+        // 3. Periodically mark stale peers offline.
+        let sweep_engine = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(4));
+            loop {
+                interval.tick().await;
+                let now = now_epoch_ms();
+                let mut offline_ids = Vec::new();
+                {
+                    let mut peers = sweep_engine.peers.write().await;
+                    for peer in peers.values_mut() {
+                        if peer.online && now - peer.last_seen_ms > PEER_OFFLINE_TIMEOUT_MS {
+                            peer.online = false;
+                            offline_ids.push(peer.endpoint_id.clone());
+                        }
+                    }
+                }
+                for endpoint_id in offline_ids {
+                    let _ = sweep_engine.events.send(CoreEvent::PeerOffline { endpoint_id });
+                }
+            }
+        });
+    }
+
+    async fn on_beacon_received(&self, discovered: crate::network::DiscoveredPeer) {
+        let local_id = self.node.endpoint_id.clone();
+        if discovered.beacon.endpoint_id == local_id {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        let peer_id = discovered.beacon.endpoint_id.clone();
+        let ip_str = discovered.ip.to_string();
+        let quic_addr = discovered.quic_addr();
+
+        self.peer_addrs.write().await.insert(peer_id.clone(), quic_addr);
+
+        let (is_new, updated_peer) = {
+            let mut peers = self.peers.write().await;
+            if let Some(existing) = peers.get_mut(&peer_id) {
+                let was_offline = !existing.online;
+                let changed = was_offline
+                    || existing.nickname != discovered.beacon.nickname
+                    || existing.ip_hint.as_deref() != Some(ip_str.as_str());
+                existing.nickname = discovered.beacon.nickname;
+                existing.os = discovered.beacon.os;
+                existing.ip_hint = Some(ip_str);
+                existing.online = true;
+                existing.last_seen_ms = now_ms;
+                (false, changed.then(|| existing.clone()))
+            } else {
+                let info = PeerInfo {
+                    endpoint_id: peer_id.clone(),
+                    nickname: discovered.beacon.nickname,
+                    os: discovered.beacon.os,
+                    ip_hint: Some(ip_str),
+                    online: true,
+                    trust_state: TrustState::Discovered,
+                    auto_accept_files: false,
+                    last_seen_ms: now_ms,
+                    fingerprint: short_fingerprint(&peer_id),
+                };
+                peers.insert(peer_id.clone(), info.clone());
+                (true, Some(info))
+            }
+        };
+
+        if let Some(peer) = updated_peer {
+            if is_new {
+                let _ = self.events.send(CoreEvent::PeerDiscovered(peer));
+            } else {
+                let _ = self.events.send(CoreEvent::PeerUpdated(peer));
+            }
+        }
+    }
+
+    async fn handle_incoming(&self, incoming: iroh::endpoint::Incoming) -> Result<()> {
+        let conn = incoming.await?;
+        let remote_id = conn.remote_id().to_string();
+        let alpn = conn.alpn().to_vec();
+
+        if alpn == ALPN_CTRL {
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            let frame = read_ctrl_frame(&mut recv).await?;
+            let reply = self.handle_ctrl_frame(&remote_id, frame).await?;
+            if let Some(resp) = reply {
+                write_ctrl_frame(&mut send, &resp).await?;
+            }
+            let _ = send.finish();
+        } else if alpn == ALPN_FILE {
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            let header = read_file_header(&mut recv).await?;
+            self.receive_file_stream(&remote_id, header, &mut recv).await?;
+            let _ = send.write_all(b"OK").await;
+            let _ = send.finish();
+        }
+        Ok(())
+    }
+
+    async fn handle_ctrl_frame(
+        &self,
+        remote_id: &str,
+        frame: ControlFrame,
+    ) -> Result<Option<ControlFrame>> {
+        let now_ms = now_epoch_ms();
+        match frame {
+            ControlFrame::PairRequest {
+                nickname,
+                os,
+                sas_code: _,
+            } => {
+                let sas_code = derive_sas_code(&self.node.endpoint_id, remote_id);
+                {
+                    let mut peers = self.peers.write().await;
+                    let entry = peers.entry(remote_id.to_string()).or_insert_with(|| PeerInfo {
+                        endpoint_id: remote_id.to_string(),
+                        nickname: nickname.clone(),
+                        os,
+                        ip_hint: None,
+                        online: true,
+                        trust_state: TrustState::PendingIncoming,
+                        auto_accept_files: false,
+                        last_seen_ms: now_ms,
+                        fingerprint: short_fingerprint(remote_id),
+                    });
+                    entry.nickname = nickname.clone();
+                    entry.os = os;
+                    entry.online = true;
+                    entry.trust_state = TrustState::PendingIncoming;
+                    entry.last_seen_ms = now_ms;
+                }
+                let _ = self.events.send(CoreEvent::PairUpdated {
+                    endpoint_id: remote_id.to_string(),
+                    trust_state: TrustState::PendingIncoming,
+                });
+                let _ = self.events.send(CoreEvent::PairRequested(PairingChallenge {
+                    peer_id: remote_id.to_string(),
+                    nickname,
+                    sas_code,
+                    incoming: true,
+                    created_at_ms: now_ms,
+                }));
+                Ok(None)
+            }
+            ControlFrame::PairAccept { nickname, os } => {
+                let peer_snapshot = {
+                    let mut peers = self.peers.write().await;
+                    let entry = peers.entry(remote_id.to_string()).or_insert_with(|| PeerInfo {
+                        endpoint_id: remote_id.to_string(),
+                        nickname: nickname.clone(),
+                        os,
+                        ip_hint: None,
+                        online: true,
+                        trust_state: TrustState::Trusted,
+                        auto_accept_files: false,
+                        last_seen_ms: now_ms,
+                        fingerprint: short_fingerprint(remote_id),
+                    });
+                    entry.nickname = nickname;
+                    entry.os = os;
+                    entry.trust_state = TrustState::Trusted;
+                    entry.last_seen_ms = now_ms;
+                    entry.clone()
+                };
+                self.store.upsert_trusted_peer(&peer_snapshot, now_ms).await?;
+                let _ = self.events.send(CoreEvent::PairUpdated {
+                    endpoint_id: remote_id.to_string(),
+                    trust_state: TrustState::Trusted,
+                });
+                Ok(None)
+            }
+            ControlFrame::PairReject { .. } | ControlFrame::Unpair => {
+                if let Some(peer) = self.peers.write().await.get_mut(remote_id) {
+                    peer.trust_state = TrustState::Discovered;
+                }
+                self.store.remove_trusted_peer(remote_id).await?;
+                let _ = self.events.send(CoreEvent::PairUpdated {
+                    endpoint_id: remote_id.to_string(),
+                    trust_state: TrustState::Discovered,
+                });
+                Ok(None)
+            }
+            ControlFrame::ChatText {
+                msg_id,
+                ts_ms,
+                text,
+                reply_to,
+            } => {
+                let msg = StoredMessage {
+                    msg_id: msg_id.clone(),
+                    peer_id: remote_id.to_string(),
+                    incoming: true,
+                    text,
+                    ts_ms,
+                    status: AckStatus::Delivered,
+                    reply_to,
+                };
+                self.store.save_message(&msg).await?;
+                let _ = self.events.send(CoreEvent::MessageReceived(msg));
+                Ok(Some(ControlFrame::ChatAck {
+                    msg_id,
+                    status: AckStatus::Delivered,
+                }))
+            }
+            ControlFrame::ChatAck { msg_id, status } => {
+                self.store.update_message_status(&msg_id, status).await?;
+                let _ = self.events.send(CoreEvent::MessageAck {
+                    msg_id,
+                    peer_id: remote_id.to_string(),
+                    status,
+                });
+                Ok(None)
+            }
+            ControlFrame::FileOffer {
+                task_id,
+                items,
+                total_bytes,
+                ts_ms: _,
+            } => {
+                let file_name = if items.len() == 1 {
+                    items[0].rel_path.clone()
+                } else {
+                    format!("{} 等 {} 个文件", items[0].rel_path, items.len())
+                };
+                let peer_name = self
+                    .peers
+                    .read()
+                    .await
+                    .get(remote_id)
+                    .map(|p| p.nickname.clone())
+                    .unwrap_or_else(|| "局域网设备".to_string());
+                let entry = TransferEntry {
+                    task_id: task_id.clone(),
+                    peer_id: remote_id.to_string(),
+                    direction: "receive".to_string(),
+                    items: items.clone(),
+                    local_paths: Vec::new(),
+                    total_bytes,
+                    cancelled: false,
+                };
+                self.transfers.write().await.insert(task_id.clone(), entry);
+
+                let _ = self.events.send(CoreEvent::TransferOffered {
+                    task_id: task_id.clone(),
+                    peer_id: remote_id.to_string(),
+                    peer_name,
+                    file_name: file_name.clone(),
+                    item_count: items.len(),
+                    total_bytes,
+                    direction: "receive".to_string(),
+                });
+
+                // Auto-accept when configured for trusted peers.
+                let auto_accept = {
+                    let cfg = self.config.read().await;
+                    let is_trusted = self
+                        .peers
+                        .read()
+                        .await
+                        .get(remote_id)
+                        .map(|p| p.trust_state == TrustState::Trusted)
+                        .unwrap_or(false);
+                    cfg.auto_accept_from_trusted && is_trusted
+                };
+                if auto_accept {
+                    let eng = self.clone();
+                    let tid = task_id.clone();
+                    tokio::spawn(async move {
+                        let _ = eng.accept_transfer(&tid).await;
+                    });
+                }
+                Ok(None)
+            }
+            ControlFrame::FileAccept {
+                task_id,
+                resume_offsets,
+            } => {
+                let eng = self.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = eng.stream_outgoing_transfer(&task_id, resume_offsets).await {
+                        tracing::error!(?err, %task_id, "outgoing file transfer failed");
+                    }
+                });
+                Ok(None)
+            }
+            ControlFrame::FileReject { task_id, .. } => {
+                self.emit_terminal_progress(&task_id, TransferStatus::Rejected)
+                    .await;
+                Ok(None)
+            }
+            ControlFrame::FileCancel { task_id } => {
+                if let Some(t) = self.transfers.write().await.get_mut(&task_id) {
+                    t.cancelled = true;
+                }
+                self.emit_terminal_progress(&task_id, TransferStatus::Cancelled)
+                    .await;
+                Ok(None)
+            }
+            ControlFrame::Hello { .. } => Ok(None),
+        }
+    }
+
+    async fn send_ctrl_frame(
+        &self,
+        peer_id: &str,
+        frame: &ControlFrame,
+    ) -> Result<Option<ControlFrame>> {
+        let addr = *self
+            .peer_addrs
+            .read()
+            .await
+            .get(peer_id)
+            .with_context(|| format!("peer {peer_id} is not currently reachable on LAN"))?;
+        let conn = self.node.connect_alpn(peer_id, addr, ALPN_CTRL).await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        write_ctrl_frame(&mut send, frame).await?;
+        let _ = send.finish();
+
+        // Optional response frame (e.g., ChatAck).
+        match tokio::time::timeout(Duration::from_secs(5), read_ctrl_frame(&mut recv)).await {
+            Ok(Ok(resp)) => Ok(Some(resp)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn stream_outgoing_transfer(
+        &self,
+        task_id: &str,
+        resume_offsets: Vec<u64>,
+    ) -> Result<()> {
+        let entry = self
+            .transfers
+            .read()
+            .await
+            .get(task_id)
+            .cloned()
+            .context("transfer task not found")?;
+        let addr = *self
+            .peer_addrs
+            .read()
+            .await
+            .get(&entry.peer_id)
+            .context("peer address unavailable")?;
+        let file_name = transfer_label(&entry.items);
+        let mut bytes_done = resume_offsets.iter().sum::<u64>();
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+
+        for (idx, (item, path)) in entry.items.iter().zip(entry.local_paths.iter()).enumerate() {
+            let offset = resume_offsets.get(idx).copied().unwrap_or(0);
+            if offset >= item.size {
+                continue;
+            }
+            let remaining = item.size - offset;
+            let conn = self.node.connect_alpn(&entry.peer_id, addr, ALPN_FILE).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_file_header(
+                &mut send,
+                &FileStreamHeader {
+                    task_id: task_id.to_string(),
+                    file_index: idx as u32,
+                    offset,
+                    length: remaining,
+                },
+            )
+            .await?;
+
+            let mut file = tokio::fs::File::open(path).await?;
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+            let mut sent_for_file = 0u64;
+
+            while sent_for_file < remaining {
+                if self
+                    .transfers
+                    .read()
+                    .await
+                    .get(task_id)
+                    .map(|t| t.cancelled)
+                    .unwrap_or(true)
+                {
+                    let _ = send.finish();
+                    return Ok(());
+                }
+                let to_read = ((remaining - sent_for_file) as usize).min(buf.len());
+                let n = file.read(&mut buf[..to_read]).await?;
+                if n == 0 {
+                    break;
+                }
+                send.write_all(&buf[..n]).await?;
+                sent_for_file += n as u64;
+                bytes_done += n as u64;
+
+                if last_emit.elapsed() >= PROGRESS_THROTTLE {
+                    let secs = started.elapsed().as_secs_f64().max(0.001);
+                    let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
+                        task_id: task_id.to_string(),
+                        peer_id: entry.peer_id.clone(),
+                        file_name: file_name.clone(),
+                        direction: "send".to_string(),
+                        bytes_done,
+                        total_bytes: entry.total_bytes,
+                        speed_bps: (bytes_done as f64 / secs) as u64,
+                        status: TransferStatus::Transferring,
+                    }));
+                    last_emit = Instant::now();
+                }
+            }
+            let _ = send.finish();
+            let mut ack = [0u8; 2];
+            let _ = recv.read_exact(&mut ack).await;
+        }
+
+        let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
+            task_id: task_id.to_string(),
+            peer_id: entry.peer_id,
+            file_name,
+            direction: "send".to_string(),
+            bytes_done: entry.total_bytes,
+            total_bytes: entry.total_bytes,
+            speed_bps: 0,
+            status: TransferStatus::Completed,
+        }));
+        Ok(())
+    }
+
+    async fn receive_file_stream(
+        &self,
+        remote_id: &str,
+        header: FileStreamHeader,
+        recv: &mut iroh::endpoint::RecvStream,
+    ) -> Result<()> {
+        let entry = self
+            .transfers
+            .read()
+            .await
+            .get(&header.task_id)
+            .cloned()
+            .context("unknown incoming transfer task")?;
+        if entry.peer_id != remote_id {
+            anyhow::bail!("transfer sender mismatch");
+        }
+        let item = entry
+            .items
+            .get(header.file_index as usize)
+            .cloned()
+            .context("invalid file index")?;
+        let target = entry
+            .local_paths
+            .get(header.file_index as usize)
+            .cloned()
+            .context("missing target path")?;
+        let part_path = part_file_path(&target);
+        if let Some(parent) = part_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&part_path)
+            .await?;
+        file.seek(std::io::SeekFrom::Start(header.offset)).await?;
+
+        let file_name = transfer_label(&entry.items);
+        let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+        let mut received = 0u64;
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+
+        while received < header.length {
+            let to_read = ((header.length - received) as usize).min(buf.len());
+            let n = recv.read(&mut buf[..to_read]).await?.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).await?;
+            received += n as u64;
+
+            if last_emit.elapsed() >= PROGRESS_THROTTLE {
+                let secs = started.elapsed().as_secs_f64().max(0.001);
+                let bytes_done = header.offset + received;
+                let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
+                    task_id: header.task_id.clone(),
+                    peer_id: remote_id.to_string(),
+                    file_name: file_name.clone(),
+                    direction: "receive".to_string(),
+                    bytes_done,
+                    total_bytes: entry.total_bytes,
+                    speed_bps: (received as f64 / secs) as u64,
+                    status: TransferStatus::Transferring,
+                }));
+                last_emit = Instant::now();
+            }
+        }
+        file.flush().await?;
+        drop(file);
+
+        // Verify BLAKE3 checksum before atomic rename.
+        if let Some(expected) = item.blake3 {
+            let actual = hash_file_blake3(&part_path).await?;
+            if actual != expected {
+                let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
+                    task_id: header.task_id,
+                    peer_id: remote_id.to_string(),
+                    file_name,
+                    direction: "receive".to_string(),
+                    bytes_done: header.offset + received,
+                    total_bytes: entry.total_bytes,
+                    speed_bps: 0,
+                    status: TransferStatus::Failed,
+                }));
+                anyhow::bail!("BLAKE3 verification failed for {}", item.rel_path);
+            }
+        }
+
+        tokio::fs::rename(&part_path, &target).await?;
+
+        if header.file_index as usize + 1 == entry.items.len() {
+            let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
+                task_id: header.task_id,
+                peer_id: remote_id.to_string(),
+                file_name,
+                direction: "receive".to_string(),
+                bytes_done: entry.total_bytes,
+                total_bytes: entry.total_bytes,
+                speed_bps: 0,
+                status: TransferStatus::Completed,
+            }));
+        }
+        Ok(())
+    }
+
+    async fn emit_terminal_progress(&self, task_id: &str, status: TransferStatus) {
+        if let Some(entry) = self.transfers.read().await.get(task_id).cloned() {
+            let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
+                task_id: task_id.to_string(),
+                peer_id: entry.peer_id,
+                file_name: transfer_label(&entry.items),
+                direction: entry.direction,
+                bytes_done: 0,
+                total_bytes: entry.total_bytes,
+                speed_bps: 0,
+                status,
+            }));
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
@@ -95,7 +758,8 @@ impl CoreEngine {
         let mut p = self.profile.write().await;
         if !trimmed.is_empty() {
             p.nickname = trimmed.clone();
-            self.config.write().await.nickname = trimmed;
+            self.config.write().await.nickname = trimmed.clone();
+            let _ = self.store.set_setting("nickname", &trimmed).await;
         }
         p.clone()
     }
@@ -105,41 +769,81 @@ impl CoreEngine {
     }
 
     pub async fn request_pair(&self, peer_id: &str) -> Result<PairingChallenge> {
-        let local_id = self.profile.read().await.endpoint_id.clone();
+        let profile = self.profile.read().await.clone();
         let now_ms = now_epoch_ms();
-        let mut peers = self.peers.write().await;
-        let nickname = peers
-            .get_mut(peer_id)
-            .map(|p| {
-                p.trust_state = TrustState::PendingOutgoing;
-                p.nickname.clone()
-            })
-            .unwrap_or_else(|| "局域网设备".to_string());
-        let challenge = PairingChallenge::new(&local_id, peer_id.to_string(), nickname, false, now_ms);
+        let sas_code = derive_sas_code(&profile.endpoint_id, peer_id);
+
+        let nickname = {
+            let mut peers = self.peers.write().await;
+            peers
+                .get_mut(peer_id)
+                .map(|p| {
+                    p.trust_state = TrustState::PendingOutgoing;
+                    p.nickname.clone()
+                })
+                .unwrap_or_else(|| "局域网设备".to_string())
+        };
+
+        let _ = self
+            .send_ctrl_frame(
+                peer_id,
+                &ControlFrame::PairRequest {
+                    nickname: profile.nickname,
+                    os: profile.os,
+                    sas_code: sas_code.clone(),
+                },
+            )
+            .await?;
+
         let _ = self.events.send(CoreEvent::PairUpdated {
             endpoint_id: peer_id.to_string(),
             trust_state: TrustState::PendingOutgoing,
         });
-        Ok(challenge)
+
+        Ok(PairingChallenge {
+            peer_id: peer_id.to_string(),
+            nickname,
+            sas_code,
+            incoming: false,
+            created_at_ms: now_ms,
+        })
     }
 
     pub async fn respond_pair(&self, peer_id: &str, accept: bool) -> Result<()> {
+        let profile = self.profile.read().await.clone();
         let now_ms = now_epoch_ms();
         let new_state = if accept {
             TrustState::Trusted
         } else {
             TrustState::Discovered
         };
+
         let mut peer_snapshot = None;
         if let Some(peer) = self.peers.write().await.get_mut(peer_id) {
             peer.trust_state = new_state;
             peer_snapshot = Some(peer.clone());
         }
+
         if accept {
             if let Some(peer) = &peer_snapshot {
                 self.store.upsert_trusted_peer(peer, now_ms).await?;
             }
+            let _ = self
+                .send_ctrl_frame(
+                    peer_id,
+                    &ControlFrame::PairAccept {
+                        nickname: profile.nickname,
+                        os: profile.os,
+                    },
+                )
+                .await;
+        } else {
+            self.store.remove_trusted_peer(peer_id).await?;
+            let _ = self
+                .send_ctrl_frame(peer_id, &ControlFrame::PairReject { reason: None })
+                .await;
         }
+
         let _ = self.events.send(CoreEvent::PairUpdated {
             endpoint_id: peer_id.to_string(),
             trust_state: new_state,
@@ -151,33 +855,201 @@ impl CoreEngine {
         self.store.list_messages(peer_id, limit).await
     }
 
-    pub async fn save_outgoing_message(&self, peer_id: &str, text: String) -> Result<StoredMessage> {
-        let msg = StoredMessage {
-            msg_id: Uuid::new_v4().to_string(),
+    pub async fn send_text(&self, peer_id: &str, text: String) -> Result<StoredMessage> {
+        let msg_id = Uuid::new_v4().to_string();
+        let ts_ms = now_epoch_ms();
+        let mut msg = StoredMessage {
+            msg_id: msg_id.clone(),
             peer_id: peer_id.to_string(),
             incoming: false,
-            text,
-            ts_ms: now_epoch_ms(),
-            status: lan_im_proto::AckStatus::Sent,
+            text: text.clone(),
+            ts_ms,
+            status: AckStatus::Sending,
             reply_to: None,
         };
         self.store.save_message(&msg).await?;
+
+        let send_res = self
+            .send_ctrl_frame(
+                peer_id,
+                &ControlFrame::ChatText {
+                    msg_id: msg_id.clone(),
+                    ts_ms,
+                    text,
+                    reply_to: None,
+                },
+            )
+            .await;
+
+        msg.status = match send_res {
+            Ok(Some(ControlFrame::ChatAck { status, .. })) => status,
+            Ok(_) => AckStatus::Sent,
+            Err(err) => {
+                tracing::warn!(?err, "failed to send chat message over LAN");
+                AckStatus::Failed
+            }
+        };
+        self.store.update_message_status(&msg_id, msg.status).await?;
         Ok(msg)
+    }
+
+    pub async fn send_files(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<TransferProgress> {
+        let mut items = Vec::new();
+        let mut local_paths = Vec::new();
+        for path in paths {
+            let meta = tokio::fs::metadata(&path)
+                .await
+                .with_context(|| format!("cannot read metadata for {}", path.display()))?;
+            if !meta.is_file() {
+                continue;
+            }
+            let rel_path = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let digest = hash_file_blake3(&path).await?;
+            items.push(FileOfferItem {
+                rel_path,
+                size: meta.len(),
+                blake3: Some(digest),
+            });
+            local_paths.push(path);
+        }
+        if items.is_empty() {
+            anyhow::bail!("no valid files selected");
+        }
+        let total_bytes = total_offer_bytes(&items);
+        let task_id = Uuid::new_v4().to_string();
+        let file_name = transfer_label(&items);
+
+        self.transfers.write().await.insert(
+            task_id.clone(),
+            TransferEntry {
+                task_id: task_id.clone(),
+                peer_id: peer_id.to_string(),
+                direction: "send".to_string(),
+                items: items.clone(),
+                local_paths,
+                total_bytes,
+                cancelled: false,
+            },
+        );
+
+        self.send_ctrl_frame(
+            peer_id,
+            &ControlFrame::FileOffer {
+                task_id: task_id.clone(),
+                items,
+                total_bytes,
+                ts_ms: now_epoch_ms(),
+            },
+        )
+        .await?;
+
+        Ok(TransferProgress {
+            task_id,
+            peer_id: peer_id.to_string(),
+            file_name,
+            direction: "send".to_string(),
+            bytes_done: 0,
+            total_bytes,
+            speed_bps: 0,
+            status: TransferStatus::Offered,
+        })
+    }
+
+    pub async fn accept_transfer(&self, task_id: &str) -> Result<()> {
+        let download_dir = self.profile.read().await.download_dir.clone();
+        let (peer_id, resume_offsets) = {
+            let mut transfers = self.transfers.write().await;
+            let entry = transfers
+                .get_mut(task_id)
+                .context("transfer offer not found")?;
+            let mut targets = Vec::new();
+            let mut offsets = Vec::new();
+            for item in &entry.items {
+                let target = resolve_safe_target(&download_dir, &item.rel_path)?;
+                let part = part_file_path(&target);
+                let existing_len = tokio::fs::metadata(&part)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                offsets.push(existing_len.min(item.size));
+                targets.push(target);
+            }
+            entry.local_paths = targets;
+            (entry.peer_id.clone(), offsets)
+        };
+
+        self.send_ctrl_frame(
+            &peer_id,
+            &ControlFrame::FileAccept {
+                task_id: task_id.to_string(),
+                resume_offsets,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn reject_transfer(&self, task_id: &str) -> Result<()> {
+        let peer_id = self
+            .transfers
+            .read()
+            .await
+            .get(task_id)
+            .map(|t| t.peer_id.clone());
+        if let Some(pid) = peer_id {
+            let _ = self
+                .send_ctrl_frame(
+                    &pid,
+                    &ControlFrame::FileReject {
+                        task_id: task_id.to_string(),
+                        reason: None,
+                    },
+                )
+                .await;
+        }
+        self.emit_terminal_progress(task_id, TransferStatus::Rejected)
+            .await;
+        Ok(())
+    }
+
+    pub async fn cancel_transfer(&self, task_id: &str) -> Result<()> {
+        let peer_id = {
+            let mut transfers = self.transfers.write().await;
+            if let Some(t) = transfers.get_mut(task_id) {
+                t.cancelled = true;
+                Some(t.peer_id.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(pid) = peer_id {
+            let _ = self
+                .send_ctrl_frame(
+                    &pid,
+                    &ControlFrame::FileCancel {
+                        task_id: task_id.to_string(),
+                    },
+                )
+                .await;
+        }
+        self.emit_terminal_progress(task_id, TransferStatus::Cancelled)
+            .await;
+        Ok(())
     }
 }
 
-async fn load_or_create_node_id(data_dir: &std::path::Path) -> Result<String> {
-    tokio::fs::create_dir_all(data_dir).await?;
-    let id_file = data_dir.join("endpoint_id");
-    if let Ok(existing) = tokio::fs::read_to_string(&id_file).await {
-        let trimmed = existing.trim().to_string();
-        if !trimmed.is_empty() {
-            return Ok(trimmed);
-        }
+fn transfer_label(items: &[FileOfferItem]) -> String {
+    if items.is_empty() {
+        "文件".to_string()
+    } else if items.len() == 1 {
+        items[0].rel_path.clone()
+    } else {
+        format!("{} 等 {} 个文件", items[0].rel_path, items.len())
     }
-    let generated = format!("lan-{}", Uuid::new_v4().simple());
-    tokio::fs::write(&id_file, &generated).await?;
-    Ok(generated)
 }
 
 pub fn now_epoch_ms() -> i64 {

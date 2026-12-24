@@ -13,7 +13,8 @@ import {
   ShieldCheck,
   Unlink,
 } from 'lucide-vue-next'
-import { nextTick, ref, watch } from 'vue'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import { useAppStore } from '@/stores/app'
@@ -24,6 +25,27 @@ const draft = ref('')
 const isDragging = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const messageListEl = ref<HTMLElement | null>(null)
+let unlistenDrag: (() => void) | null = null
+
+onMounted(async () => {
+  if (store.inTauri) {
+    unlistenDrag = await getCurrentWebview().onDragDropEvent((event) => {
+      if (!store.selectedPeer) return
+      if (event.payload.type === 'enter' || event.payload.type === 'over') {
+        isDragging.value = true
+      } else if (event.payload.type === 'drop') {
+        isDragging.value = false
+        void store.sendFilePathsNative(event.payload.paths)
+      } else {
+        isDragging.value = false
+      }
+    })
+  }
+})
+
+onUnmounted(() => {
+  unlistenDrag?.()
+})
 
 watch(
   () => store.activeMessages.length,
@@ -51,7 +73,11 @@ function handleKeydown(e: KeyboardEvent) {
 }
 
 function triggerFilePicker() {
-  fileInput.value?.click()
+  if (store.inTauri) {
+    void store.pickAndSendFilesNative()
+  } else {
+    fileInput.value?.click()
+  }
 }
 
 function onFileSelected(e: Event) {

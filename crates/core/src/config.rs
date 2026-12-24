@@ -38,9 +38,17 @@ impl AppConfig {
     }
 
     pub fn data_dir() -> PathBuf {
-        ProjectDirs::from("com", "huisongyun", "PineDrop")
+        let base = ProjectDirs::from("com", "huisongyun", "PineDrop")
             .map(|d| d.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".lan-im-data"))
+            .unwrap_or_else(|| PathBuf::from(".lan-im-data"));
+        // Allow running multiple isolated local profiles on one machine for testing.
+        if let Ok(profile) = std::env::var("PINEDROP_PROFILE") {
+            let clean = profile.trim();
+            if !clean.is_empty() {
+                return base.join("profiles").join(clean);
+            }
+        }
+        base
     }
 }
 
