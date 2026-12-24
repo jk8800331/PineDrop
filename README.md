@@ -15,9 +15,13 @@ PineDrop/
 ├── crates/
 │   ├── proto/                  # 共享二进制协议帧与安全校验工具
 │   ├── core/                   # 无 UI 核心引擎（网络、配对、传输、SQLite）
+│   ├── cli/                    # CLI 工具与内置 MCP stdio 服务（供本地 AI Agent 调用）
 │   └── desktop/                # Tauri v2 桌面壳层与 IPC 桥接
 ├── ui/                         # Vue 3 + TS + Pinia + Tailwind + shadcn-vue 风格组件
-├── docs/architecture.md        # 详细架构设计文档
+├── AGENTS.md                   # AI Agent 开发与仓库规范
+├── docs/
+│   ├── architecture.md         # 详细架构设计文档
+│   └── agent-mcp.md            # CLI 与 MCP 接入指南
 └── .github/workflows/
     ├── ci.yml                  # GitHub Actions CI（UI + Win/macOS Rust 检查）
     └── release.yml             # 推送 v* 标签自动打包 Win .exe / Mac .dmg

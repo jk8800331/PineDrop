@@ -804,6 +804,11 @@ impl CoreEngine {
         self.events.subscribe()
     }
 
+    /// Gracefully close the underlying `iroh` QUIC endpoint before process exit.
+    pub async fn shutdown(&self) {
+        self.node.endpoint.close().await;
+    }
+
     pub async fn get_profile(&self) -> LocalProfile {
         self.profile.read().await.clone()
     }
