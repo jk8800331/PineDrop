@@ -205,7 +205,11 @@ pub struct FileStreamHeader {
 /// Derive a deterministic 6-digit SAS pairing code from two EndpointIds.
 /// Both peers sort the IDs identically so both screens show the exact same code.
 pub fn derive_sas_code(id_a: &str, id_b: &str) -> String {
-    let (first, second) = if id_a <= id_b { (id_a, id_b) } else { (id_b, id_a) };
+    let (first, second) = if id_a <= id_b {
+        (id_a, id_b)
+    } else {
+        (id_b, id_a)
+    };
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lan-im-sas-v1:");
     hasher.update(first.as_bytes());
@@ -303,7 +307,10 @@ mod tests {
         assert!(sanitize_rel_path("a/../../b").is_err());
         assert!(sanitize_rel_path("/etc/passwd").is_err());
         assert!(sanitize_rel_path("C:\\Windows\\system32").is_err());
-        assert_eq!(sanitize_rel_path("docs\\2026\\plan.pdf").unwrap(), "docs/2026/plan.pdf");
+        assert_eq!(
+            sanitize_rel_path("docs\\2026\\plan.pdf").unwrap(),
+            "docs/2026/plan.pdf"
+        );
     }
 
     #[test]

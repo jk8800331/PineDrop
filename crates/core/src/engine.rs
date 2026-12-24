@@ -58,11 +58,20 @@ pub struct TransferEntry {
 pub enum CoreEvent {
     PeerDiscovered(PeerInfo),
     PeerUpdated(PeerInfo),
-    PeerOffline { endpoint_id: String },
+    PeerOffline {
+        endpoint_id: String,
+    },
     PairRequested(PairingChallenge),
-    PairUpdated { endpoint_id: String, trust_state: TrustState },
+    PairUpdated {
+        endpoint_id: String,
+        trust_state: TrustState,
+    },
     MessageReceived(StoredMessage),
-    MessageAck { msg_id: String, peer_id: String, status: AckStatus },
+    MessageAck {
+        msg_id: String,
+        peer_id: String,
+        status: AckStatus,
+    },
     TransferOffered {
         task_id: String,
         peer_id: String,
@@ -194,7 +203,10 @@ impl CoreEngine {
                 });
             }
             Err(err) => {
-                tracing::warn!(?err, "could not bind UDP discovery socket; LAN auto-discovery disabled");
+                tracing::warn!(
+                    ?err,
+                    "could not bind UDP discovery socket; LAN auto-discovery disabled"
+                );
             }
         }
 
@@ -216,7 +228,9 @@ impl CoreEngine {
                     }
                 }
                 for endpoint_id in offline_ids {
-                    let _ = sweep_engine.events.send(CoreEvent::PeerOffline { endpoint_id });
+                    let _ = sweep_engine
+                        .events
+                        .send(CoreEvent::PeerOffline { endpoint_id });
                 }
             }
         });
@@ -232,7 +246,10 @@ impl CoreEngine {
         let ip_str = discovered.ip.to_string();
         let quic_addr = discovered.quic_addr();
 
-        self.peer_addrs.write().await.insert(peer_id.clone(), quic_addr);
+        self.peer_addrs
+            .write()
+            .await
+            .insert(peer_id.clone(), quic_addr);
 
         let (is_new, updated_peer) = {
             let mut peers = self.peers.write().await;
@@ -289,7 +306,8 @@ impl CoreEngine {
         } else if alpn == ALPN_FILE {
             let (mut send, mut recv) = conn.accept_bi().await?;
             let header = read_file_header(&mut recv).await?;
-            self.receive_file_stream(&remote_id, header, &mut recv).await?;
+            self.receive_file_stream(&remote_id, header, &mut recv)
+                .await?;
             let _ = send.write_all(b"OK").await;
             let _ = send.finish();
         }
@@ -311,17 +329,19 @@ impl CoreEngine {
                 let sas_code = derive_sas_code(&self.node.endpoint_id, remote_id);
                 {
                     let mut peers = self.peers.write().await;
-                    let entry = peers.entry(remote_id.to_string()).or_insert_with(|| PeerInfo {
-                        endpoint_id: remote_id.to_string(),
-                        nickname: nickname.clone(),
-                        os,
-                        ip_hint: None,
-                        online: true,
-                        trust_state: TrustState::PendingIncoming,
-                        auto_accept_files: false,
-                        last_seen_ms: now_ms,
-                        fingerprint: short_fingerprint(remote_id),
-                    });
+                    let entry = peers
+                        .entry(remote_id.to_string())
+                        .or_insert_with(|| PeerInfo {
+                            endpoint_id: remote_id.to_string(),
+                            nickname: nickname.clone(),
+                            os,
+                            ip_hint: None,
+                            online: true,
+                            trust_state: TrustState::PendingIncoming,
+                            auto_accept_files: false,
+                            last_seen_ms: now_ms,
+                            fingerprint: short_fingerprint(remote_id),
+                        });
                     entry.nickname = nickname.clone();
                     entry.os = os;
                     entry.online = true;
@@ -344,24 +364,28 @@ impl CoreEngine {
             ControlFrame::PairAccept { nickname, os } => {
                 let peer_snapshot = {
                     let mut peers = self.peers.write().await;
-                    let entry = peers.entry(remote_id.to_string()).or_insert_with(|| PeerInfo {
-                        endpoint_id: remote_id.to_string(),
-                        nickname: nickname.clone(),
-                        os,
-                        ip_hint: None,
-                        online: true,
-                        trust_state: TrustState::Trusted,
-                        auto_accept_files: false,
-                        last_seen_ms: now_ms,
-                        fingerprint: short_fingerprint(remote_id),
-                    });
+                    let entry = peers
+                        .entry(remote_id.to_string())
+                        .or_insert_with(|| PeerInfo {
+                            endpoint_id: remote_id.to_string(),
+                            nickname: nickname.clone(),
+                            os,
+                            ip_hint: None,
+                            online: true,
+                            trust_state: TrustState::Trusted,
+                            auto_accept_files: false,
+                            last_seen_ms: now_ms,
+                            fingerprint: short_fingerprint(remote_id),
+                        });
                     entry.nickname = nickname;
                     entry.os = os;
                     entry.trust_state = TrustState::Trusted;
                     entry.last_seen_ms = now_ms;
                     entry.clone()
                 };
-                self.store.upsert_trusted_peer(&peer_snapshot, now_ms).await?;
+                self.store
+                    .upsert_trusted_peer(&peer_snapshot, now_ms)
+                    .await?;
                 let _ = self.events.send(CoreEvent::PairUpdated {
                     endpoint_id: remote_id.to_string(),
                     trust_state: TrustState::Trusted,
@@ -551,7 +575,10 @@ impl CoreEngine {
                 continue;
             }
             let remaining = item.size - offset;
-            let conn = self.node.connect_alpn(&entry.peer_id, addr, ALPN_FILE).await?;
+            let conn = self
+                .node
+                .connect_alpn(&entry.peer_id, addr, ALPN_FILE)
+                .await?;
             let (mut send, mut recv) = conn.open_bi().await?;
             write_file_header(
                 &mut send,
@@ -592,16 +619,18 @@ impl CoreEngine {
 
                 if last_emit.elapsed() >= PROGRESS_THROTTLE {
                     let secs = started.elapsed().as_secs_f64().max(0.001);
-                    let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
-                        task_id: task_id.to_string(),
-                        peer_id: entry.peer_id.clone(),
-                        file_name: file_name.clone(),
-                        direction: "send".to_string(),
-                        bytes_done,
-                        total_bytes: entry.total_bytes,
-                        speed_bps: (bytes_done as f64 / secs) as u64,
-                        status: TransferStatus::Transferring,
-                    }));
+                    let _ = self
+                        .events
+                        .send(CoreEvent::TransferProgress(TransferProgress {
+                            task_id: task_id.to_string(),
+                            peer_id: entry.peer_id.clone(),
+                            file_name: file_name.clone(),
+                            direction: "send".to_string(),
+                            bytes_done,
+                            total_bytes: entry.total_bytes,
+                            speed_bps: (bytes_done as f64 / secs) as u64,
+                            status: TransferStatus::Transferring,
+                        }));
                     last_emit = Instant::now();
                 }
             }
@@ -610,16 +639,18 @@ impl CoreEngine {
             let _ = recv.read_exact(&mut ack).await;
         }
 
-        let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
-            task_id: task_id.to_string(),
-            peer_id: entry.peer_id,
-            file_name,
-            direction: "send".to_string(),
-            bytes_done: entry.total_bytes,
-            total_bytes: entry.total_bytes,
-            speed_bps: 0,
-            status: TransferStatus::Completed,
-        }));
+        let _ = self
+            .events
+            .send(CoreEvent::TransferProgress(TransferProgress {
+                task_id: task_id.to_string(),
+                peer_id: entry.peer_id,
+                file_name,
+                direction: "send".to_string(),
+                bytes_done: entry.total_bytes,
+                total_bytes: entry.total_bytes,
+                speed_bps: 0,
+                status: TransferStatus::Completed,
+            }));
         Ok(())
     }
 
@@ -679,16 +710,18 @@ impl CoreEngine {
             if last_emit.elapsed() >= PROGRESS_THROTTLE {
                 let secs = started.elapsed().as_secs_f64().max(0.001);
                 let bytes_done = header.offset + received;
-                let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
-                    task_id: header.task_id.clone(),
-                    peer_id: remote_id.to_string(),
-                    file_name: file_name.clone(),
-                    direction: "receive".to_string(),
-                    bytes_done,
-                    total_bytes: entry.total_bytes,
-                    speed_bps: (received as f64 / secs) as u64,
-                    status: TransferStatus::Transferring,
-                }));
+                let _ = self
+                    .events
+                    .send(CoreEvent::TransferProgress(TransferProgress {
+                        task_id: header.task_id.clone(),
+                        peer_id: remote_id.to_string(),
+                        file_name: file_name.clone(),
+                        direction: "receive".to_string(),
+                        bytes_done,
+                        total_bytes: entry.total_bytes,
+                        speed_bps: (received as f64 / secs) as u64,
+                        status: TransferStatus::Transferring,
+                    }));
                 last_emit = Instant::now();
             }
         }
@@ -699,16 +732,18 @@ impl CoreEngine {
         if let Some(expected) = item.blake3 {
             let actual = hash_file_blake3(&part_path).await?;
             if actual != expected {
-                let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
-                    task_id: header.task_id,
-                    peer_id: remote_id.to_string(),
-                    file_name,
-                    direction: "receive".to_string(),
-                    bytes_done: header.offset + received,
-                    total_bytes: entry.total_bytes,
-                    speed_bps: 0,
-                    status: TransferStatus::Failed,
-                }));
+                let _ = self
+                    .events
+                    .send(CoreEvent::TransferProgress(TransferProgress {
+                        task_id: header.task_id,
+                        peer_id: remote_id.to_string(),
+                        file_name,
+                        direction: "receive".to_string(),
+                        bytes_done: header.offset + received,
+                        total_bytes: entry.total_bytes,
+                        speed_bps: 0,
+                        status: TransferStatus::Failed,
+                    }));
                 anyhow::bail!("BLAKE3 verification failed for {}", item.rel_path);
             }
         }
@@ -716,32 +751,36 @@ impl CoreEngine {
         tokio::fs::rename(&part_path, &target).await?;
 
         if header.file_index as usize + 1 == entry.items.len() {
-            let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
-                task_id: header.task_id,
-                peer_id: remote_id.to_string(),
-                file_name,
-                direction: "receive".to_string(),
-                bytes_done: entry.total_bytes,
-                total_bytes: entry.total_bytes,
-                speed_bps: 0,
-                status: TransferStatus::Completed,
-            }));
+            let _ = self
+                .events
+                .send(CoreEvent::TransferProgress(TransferProgress {
+                    task_id: header.task_id,
+                    peer_id: remote_id.to_string(),
+                    file_name,
+                    direction: "receive".to_string(),
+                    bytes_done: entry.total_bytes,
+                    total_bytes: entry.total_bytes,
+                    speed_bps: 0,
+                    status: TransferStatus::Completed,
+                }));
         }
         Ok(())
     }
 
     async fn emit_terminal_progress(&self, task_id: &str, status: TransferStatus) {
         if let Some(entry) = self.transfers.read().await.get(task_id).cloned() {
-            let _ = self.events.send(CoreEvent::TransferProgress(TransferProgress {
-                task_id: task_id.to_string(),
-                peer_id: entry.peer_id,
-                file_name: transfer_label(&entry.items),
-                direction: entry.direction,
-                bytes_done: 0,
-                total_bytes: entry.total_bytes,
-                speed_bps: 0,
-                status,
-            }));
+            let _ = self
+                .events
+                .send(CoreEvent::TransferProgress(TransferProgress {
+                    task_id: task_id.to_string(),
+                    peer_id: entry.peer_id,
+                    file_name: transfer_label(&entry.items),
+                    direction: entry.direction,
+                    bytes_done: 0,
+                    total_bytes: entry.total_bytes,
+                    speed_bps: 0,
+                    status,
+                }));
         }
     }
 
@@ -889,7 +928,9 @@ impl CoreEngine {
                 AckStatus::Failed
             }
         };
-        self.store.update_message_status(&msg_id, msg.status).await?;
+        self.store
+            .update_message_status(&msg_id, msg.status)
+            .await?;
         Ok(msg)
     }
 

@@ -16,13 +16,10 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
-            args: --target x86_64-pc-windows-msvc
             target: x86_64-pc-windows-msvc
           - platform: macos-latest
-            args: --target aarch64-apple-darwin
             target: aarch64-apple-darwin
           - platform: macos-latest
-            args: --target x86_64-apple-darwin
             target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
@@ -58,6 +55,9 @@ jobs:
           sips -z 128 128   crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_128x128.png
           sips -z 256 256   crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_128x128@2x.png
           sips -z 256 256   crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_256x256.png
+          sips -z 512 512   crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_256x256@2x.png
+          sips -z 512 512   crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_512x512.png
+          sips -z 1024 1024 crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_512x512@2x.png
           iconutil -c icns /tmp/pinedrop.iconset -o crates/desktop/icons/icon.icns
 
       - uses: tauri-apps/tauri-action@v0
@@ -70,4 +70,4 @@ jobs:
           releaseBody: "Windows 与 macOS（Apple Silicon / Intel）双平台局域网直连安装包。"
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          args: --target ${{ matrix.target }}

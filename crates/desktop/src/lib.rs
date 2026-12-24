@@ -91,7 +91,11 @@ async fn pick_files(app: AppHandle) -> Result<Vec<String>, String> {
             .blocking_pick_files()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|p| p.into_path().ok().map(|pb| pb.to_string_lossy().to_string()))
+            .filter_map(|p| {
+                p.into_path()
+                    .ok()
+                    .map(|pb| pb.to_string_lossy().to_string())
+            })
             .collect::<Vec<String>>()
     })
     .await
