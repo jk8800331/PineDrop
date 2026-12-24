@@ -15,6 +15,29 @@ pub const ALPN_FILE: &[u8] = b"lan-im/file/1";
 /// Default chunk size for streaming file transfers (1 MiB).
 pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 
+/// Maximum serialized size of a single `ControlFrame` (4 MiB).
+pub const MAX_CTRL_FRAME_SIZE: usize = 4 * 1024 * 1024;
+
+/// Maximum serialized size of a `FileStreamHeader` (64 KiB).
+pub const MAX_FILE_HEADER_SIZE: usize = 64 * 1024;
+
+/// UDP multicast group & port used for zero-config LAN peer discovery.
+pub const DISCOVERY_MULTICAST_ADDR: &str = "224.0.0.167";
+pub const DISCOVERY_PORT: u16 = 45123;
+pub const DISCOVERY_MAGIC: &str = "PINEDROP1";
+
+/// Compact UDP beacon broadcast on the LAN so peers discover each other's
+/// `EndpointId` and direct QUIC port with zero servers required.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryBeacon {
+    pub magic: String,
+    pub endpoint_id: String,
+    pub nickname: String,
+    pub os: DeviceOs,
+    pub quic_port: u16,
+    pub ts_ms: i64,
+}
+
 #[derive(Debug, Error)]
 pub enum ProtoError {
     #[error("postcard serialization failed: {0}")]
@@ -182,7 +205,11 @@ pub struct FileStreamHeader {
 /// Derive a deterministic 6-digit SAS pairing code from two EndpointIds.
 /// Both peers sort the IDs identically so both screens show the exact same code.
 pub fn derive_sas_code(id_a: &str, id_b: &str) -> String {
-    let (first, second) = if id_a <= id_b { (id_a, id_b) } else { (id_b, id_a) };
+    let (first, second) = if id_a <= id_b {
+        (id_a, id_b)
+    } else {
+        (id_b, id_a)
+    };
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"lan-im-sas-v1:");
     hasher.update(first.as_bytes());
@@ -218,6 +245,23 @@ pub fn decode_frame(bytes: &[u8]) -> Result<ControlFrame, ProtoError> {
     Ok(postcard::from_bytes(bytes)?)
 }
 
+/// Encode a `FileStreamHeader` with a 4-byte big-endian length prefix.
+pub fn encode_file_header(header: &FileStreamHeader) -> Result<Vec<u8>, ProtoError> {
+    let body = postcard::to_allocvec(header)?;
+    if body.len() > MAX_FILE_HEADER_SIZE {
+        return Err(ProtoError::FrameTooLarge(body.len(), MAX_FILE_HEADER_SIZE));
+    }
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&body);
+    Ok(buf)
+}
+
+/// Decode a `FileStreamHeader` payload (without the 4-byte length prefix).
+pub fn decode_file_header(bytes: &[u8]) -> Result<FileStreamHeader, ProtoError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
 /// Ensure a file offer relative path cannot escape the download directory.
 pub fn sanitize_rel_path(raw: &str) -> Result<String, ProtoError> {
     let normalized = raw.replace('\\', "/");
@@ -242,4 +286,47 @@ pub fn sanitize_rel_path(raw: &str) -> Result<String, ProtoError> {
         return Err(ProtoError::UnsafePath(raw.to_string()));
     }
     Ok(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sas_code_is_symmetric_and_six_digits() {
+        let a = derive_sas_code("peer-alpha", "peer-beta");
+        let b = derive_sas_code("peer-beta", "peer-alpha");
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 6);
+        assert!(a.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn sanitize_rel_path_blocks_traversal() {
+        assert!(sanitize_rel_path("../secret").is_err());
+        assert!(sanitize_rel_path("a/../../b").is_err());
+        assert!(sanitize_rel_path("/etc/passwd").is_err());
+        assert!(sanitize_rel_path("C:\\Windows\\system32").is_err());
+        assert_eq!(
+            sanitize_rel_path("docs\\2026\\plan.pdf").unwrap(),
+            "docs/2026/plan.pdf"
+        );
+    }
+
+    #[test]
+    fn control_frame_roundtrip() {
+        let frame = ControlFrame::ChatText {
+            msg_id: "m1".into(),
+            ts_ms: 1_700_000_000_000,
+            text: "你好 PineDrop".into(),
+            reply_to: None,
+        };
+        let encoded = encode_frame(&frame, MAX_CTRL_FRAME_SIZE).unwrap();
+        let len = u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
+        assert_eq!(len, encoded.len() - 4);
+        match decode_frame(&encoded[4..]).unwrap() {
+            ControlFrame::ChatText { text, .. } => assert_eq!(text, "你好 PineDrop"),
+            _ => panic!("unexpected frame variant"),
+        }
+    }
 }

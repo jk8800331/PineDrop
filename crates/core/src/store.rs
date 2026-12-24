@@ -16,7 +16,7 @@ pub struct StoredMessage {
     pub reply_to: Option<String>,
 }
 
-/// SQLite-backed persistence for trusted peers, chat history, and resumable transfers.
+/// SQLite-backed persistence for trusted peers, chat history, settings, and resumable transfers.
 #[derive(Clone)]
 pub struct LocalStore {
     pool: SqlitePool,
@@ -81,6 +81,28 @@ impl LocalStore {
         Ok(())
     }
 
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM settings WHERE key = ?1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO settings (key, value) VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            "#,
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn upsert_trusted_peer(&self, peer: &PeerInfo, now_ms: i64) -> Result<()> {
         let os = format!("{:?}", peer.os).to_lowercase();
         sqlx::query(
@@ -122,27 +144,31 @@ impl LocalStore {
 
         Ok(rows
             .into_iter()
-            .map(|(endpoint_id, nickname, os, fingerprint, auto_accept, last_seen_ms)| PeerInfo {
-                endpoint_id,
-                nickname,
-                os: match os.as_str() {
-                    "windows" => DeviceOs::Windows,
-                    "macos" => DeviceOs::MacOs,
-                    "linux" => DeviceOs::Linux,
-                    _ => DeviceOs::Unknown,
+            .map(
+                |(endpoint_id, nickname, os, fingerprint, auto_accept, last_seen_ms)| PeerInfo {
+                    endpoint_id,
+                    nickname,
+                    os: match os.as_str() {
+                        "windows" => DeviceOs::Windows,
+                        "macos" => DeviceOs::MacOs,
+                        "linux" => DeviceOs::Linux,
+                        _ => DeviceOs::Unknown,
+                    },
+                    ip_hint: None,
+                    online: false,
+                    trust_state: TrustState::Trusted,
+                    auto_accept_files: auto_accept != 0,
+                    last_seen_ms,
+                    fingerprint,
                 },
-                ip_hint: None,
-                online: false,
-                trust_state: TrustState::Trusted,
-                auto_accept_files: auto_accept != 0,
-                last_seen_ms,
-                fingerprint,
-            })
+            )
             .collect())
     }
 
     pub async fn save_message(&self, msg: &StoredMessage) -> Result<()> {
-        let status = serde_json::to_string(&msg.status)?.trim_matches('"').to_string();
+        let status = serde_json::to_string(&msg.status)?
+            .trim_matches('"')
+            .to_string();
         sqlx::query(
             r#"
             INSERT INTO messages (msg_id, peer_id, incoming, text, ts_ms, status, reply_to)
@@ -159,6 +185,18 @@ impl LocalStore {
         .bind(&msg.reply_to)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn update_message_status(&self, msg_id: &str, status: AckStatus) -> Result<()> {
+        let status_str = serde_json::to_string(&status)?
+            .trim_matches('"')
+            .to_string();
+        sqlx::query("UPDATE messages SET status = ?1 WHERE msg_id = ?2")
+            .bind(status_str)
+            .bind(msg_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -179,19 +217,21 @@ impl LocalStore {
 
         Ok(rows
             .into_iter()
-            .map(|(msg_id, peer_id, incoming, text, ts_ms, status, reply_to)| {
-                let parsed_status = serde_json::from_str(&format!("\"{status}\""))
-                    .unwrap_or(AckStatus::Sent);
-                StoredMessage {
-                    msg_id,
-                    peer_id,
-                    incoming: incoming != 0,
-                    text,
-                    ts_ms,
-                    status: parsed_status,
-                    reply_to,
-                }
-            })
+            .map(
+                |(msg_id, peer_id, incoming, text, ts_ms, status, reply_to)| {
+                    let parsed_status =
+                        serde_json::from_str(&format!("\"{status}\"")).unwrap_or(AckStatus::Sent);
+                    StoredMessage {
+                        msg_id,
+                        peer_id,
+                        incoming: incoming != 0,
+                        text,
+                        ts_ms,
+                        status: parsed_status,
+                        reply_to,
+                    }
+                },
+            )
             .collect())
     }
 }

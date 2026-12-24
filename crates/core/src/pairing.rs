@@ -12,7 +12,13 @@ pub struct PairingChallenge {
 }
 
 impl PairingChallenge {
-    pub fn new(local_id: &str, peer_id: String, nickname: String, incoming: bool, now_ms: i64) -> Self {
+    pub fn new(
+        local_id: &str,
+        peer_id: String,
+        nickname: String,
+        incoming: bool,
+        now_ms: i64,
+    ) -> Self {
         let sas_code = derive_sas_code(local_id, &peer_id);
         Self {
             peer_id,

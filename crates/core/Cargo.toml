@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-# Enable full `iroh` P2P endpoint wiring once Rust toolchain & network deps are installed.
+default = ["iroh-net"]
+# Full `iroh` QUIC P2P transport + reserved `RelayConfig` hook.
 iroh-net = ["dep:iroh"]
 
 [dependencies]
@@ -21,4 +21,5 @@ blake3.workspace = true
 sqlx.workspace = true
 uuid.workspace = true
 directories.workspace = true
+socket2.workspace = true
 iroh = { workspace = true, optional = true }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowDownLeft, ArrowUpRight, CheckCircle2, Trash2, X } from 'lucide-vue-next'
+import { ArrowDownLeft, ArrowUpRight, CheckCircle2, FolderOpen, Trash2, X } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Progress from '@/components/ui/Progress.vue'
@@ -94,8 +94,17 @@ function statusMeta(status: TransferTask['status']) {
         <Progress
           class="mt-2.5"
           :value="percent(task)"
-          :muted="task.status === 'cancelled' || task.status === 'failed'"
+          :muted="task.status === 'cancelled' || task.status === 'failed' || task.status === 'rejected'"
         />
+
+        <!-- Incoming file offer confirmation -->
+        <div
+          v-if="task.direction === 'receive' && task.status === 'offered'"
+          class="mt-2.5 flex items-center justify-end gap-1.5"
+        >
+          <Button variant="outline" size="sm" @click="store.rejectTransfer(task.task_id)">拒绝</Button>
+          <Button size="sm" @click="store.acceptTransfer(task.task_id)">接收</Button>
+        </div>
 
         <div class="mt-2 flex items-center justify-between text-[11px] text-muted">
           <span class="font-mono tabular-nums">
@@ -112,8 +121,13 @@ function statusMeta(status: TransferTask['status']) {
       </div>
     </div>
 
-    <div class="border-t border-border px-4 py-2.5 text-[11px] text-muted">
-      保存目录：<span class="font-mono text-foreground/80">{{ store.profile.download_dir || '默认下载目录' }}</span>
+    <div class="flex items-center justify-between gap-2 border-t border-border px-4 py-2.5 text-[11px] text-muted">
+      <div class="min-w-0 truncate">
+        保存目录：<span class="font-mono text-foreground/80">{{ store.profile.download_dir || '默认下载目录' }}</span>
+      </div>
+      <Button variant="ghost" size="icon-sm" title="打开下载目录" @click="store.openDownloadDir">
+        <FolderOpen class="h-3.5 w-3.5" />
+      </Button>
     </div>
   </aside>
 </template>

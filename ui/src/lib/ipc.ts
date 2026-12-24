@@ -1,8 +1,49 @@
-import { invoke } from '@tauri-apps/api/core'
-import type { ChatMessage, LocalProfile, PairingChallenge, PeerInfo } from './types'
+import { Channel, invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import type {
+  AckStatus,
+  ChatMessage,
+  LocalProfile,
+  PairingChallenge,
+  PeerInfo,
+  TransferStatus,
+  TrustState,
+} from './types'
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+export interface TransferProgressPayload {
+  task_id: string
+  peer_id: string
+  file_name: string
+  direction: 'send' | 'receive'
+  bytes_done: number
+  total_bytes: number
+  speed_bps: number
+  status: TransferStatus
+}
+
+export type CoreEvent =
+  | { type: 'peer_discovered'; payload: PeerInfo }
+  | { type: 'peer_updated'; payload: PeerInfo }
+  | { type: 'peer_offline'; payload: { endpoint_id: string } }
+  | { type: 'pair_requested'; payload: PairingChallenge }
+  | { type: 'pair_updated'; payload: { endpoint_id: string; trust_state: TrustState } }
+  | { type: 'message_received'; payload: ChatMessage }
+  | { type: 'message_ack'; payload: { msg_id: string; peer_id: string; status: AckStatus } }
+  | {
+      type: 'transfer_offered'
+      payload: {
+        task_id: string
+        peer_id: string
+        peer_name: string
+        file_name: string
+        item_count: number
+        total_bytes: number
+        direction: 'send' | 'receive'
+      }
+    }
 
 export async function ipcGetProfile(): Promise<LocalProfile> {
   if (isTauriRuntime()) {
@@ -134,7 +175,7 @@ export async function ipcListMessages(peerId: string): Promise<ChatMessage[]> {
         msg_id: 'm3',
         peer_id: peerId,
         incoming: false,
-        text: '收到，速度跑满千兆了，比网盘快太多 👍',
+        text: '收到，速度跑满千兆了，比网盘快太多',
         ts_ms: now - 520_000,
         status: 'read',
       },
@@ -145,7 +186,7 @@ export async function ipcListMessages(peerId: string): Promise<ChatMessage[]> {
       msg_id: `intro-${peerId}`,
       peer_id: peerId,
       incoming: true,
-      text: '已处于同一局域网，点击发送消息或直接把文件/文件夹拖进窗口即可直连传输。',
+      text: '已处于同一局域网，点击发送消息或直接把文件拖进窗口即可直连传输。',
       ts_ms: now - 120_000,
       status: 'delivered',
     },
@@ -164,4 +205,60 @@ export async function ipcSendText(peerId: string, text: string): Promise<ChatMes
     ts_ms: Date.now(),
     status: 'delivered',
   }
+}
+
+export async function ipcPickFiles(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>('pick_files')
+  }
+  return []
+}
+
+export async function ipcSendFiles(
+  peerId: string,
+  paths: string[],
+): Promise<TransferProgressPayload> {
+  return invoke<TransferProgressPayload>('send_files', { peerId, paths })
+}
+
+export async function ipcAcceptTransfer(taskId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('accept_transfer', { taskId })
+  }
+}
+
+export async function ipcRejectTransfer(taskId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('reject_transfer', { taskId })
+  }
+}
+
+export async function ipcCancelTransfer(taskId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('cancel_transfer', { taskId })
+  }
+}
+
+export async function ipcOpenDownloadDir(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('open_download_dir')
+  }
+}
+
+export async function ipcSubscribeCoreEvents(
+  handler: (event: CoreEvent) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null
+  return listen<CoreEvent>('core-event', (e) => {
+    handler(e.payload)
+  })
+}
+
+export async function ipcSubscribeTransferProgress(
+  handler: (payload: TransferProgressPayload) => void,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  const channel = new Channel<TransferProgressPayload>()
+  channel.onmessage = handler
+  await invoke('subscribe_transfer_progress', { onProgress: channel })
 }

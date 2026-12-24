@@ -18,8 +18,16 @@ PineDrop/
 │   └── desktop/                # Tauri v2 桌面壳层与 IPC 桥接
 ├── ui/                         # Vue 3 + TS + Pinia + Tailwind + shadcn-vue 风格组件
 ├── docs/architecture.md        # 详细架构设计文档
-└── .github/workflows/ci.yml    # GitHub Actions CI（UI + Win/macOS Rust 检查）
+└── .github/workflows/
+    ├── ci.yml                  # GitHub Actions CI（UI + Win/macOS Rust 检查）
+    └── release.yml             # 推送 v* 标签自动打包 Win .exe / Mac .dmg
 ```
+
+## macOS 说明
+
+- 推代码到 GitHub 后，执行 `git tag v0.1.0 && git push --tags` 即可自动触发 [release.yml](.github/workflows/release.yml)，在云端同时产出 Windows 与 macOS（Apple Silicon + Intel）安装包草稿。
+- `crates/desktop/Info.plist` 已声明 `NSLocalNetworkUsageDescription`，兼容 macOS Sequoia+ 的局域网权限弹窗。
+- 未进行 Apple 公证的开源测试包，首次打开时请在「系统设置 → 隐私与安全性」中点击“仍要打开”，或执行：`xattr -cr /Applications/PineDrop.app`。
 
 ## 快速开始
 
