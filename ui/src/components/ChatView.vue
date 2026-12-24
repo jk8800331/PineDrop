@@ -4,18 +4,21 @@ import {
   ArrowLeftRight,
   Check,
   CheckCheck,
+  Download,
   FileUp,
   FolderOpen,
   Laptop,
   Monitor,
   Paperclip,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   Unlink,
   X,
 } from 'lucide-vue-next'
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import { useI18n } from '@/lib/i18n'
@@ -29,7 +32,38 @@ const isDragging = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const messageListEl = ref<HTMLElement | null>(null)
 const previewImageUrl = ref<string | null>(null)
+const chatSearchOpen = ref(false)
+const chatSearchText = ref('')
+const displayedMessages = computed(() => {
+  const q = chatSearchText.value.trim().toLowerCase()
+  if (!q) return store.activeMessages
+  return store.activeMessages.filter((m) => m.text.toLowerCase().includes(q))
+})
 let unlistenDrag: (() => void) | null = null
+
+function exportChatMarkdown() {
+  const peer = store.selectedPeer
+  if (!peer) return
+  const lines = [`# PineDrop Chat — ${peer.nickname} (${peer.fingerprint})`, '']
+  for (const m of store.activeMessages) {
+    const who = m.incoming ? peer.nickname : store.profile.nickname
+    lines.push(`- **${who}** (${formatTime(m.ts_ms)}): ${m.text}`)
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `pinedrop-${peer.nickname}-${Date.now()}.md`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+async function handleClearChat() {
+  if (!store.selectedPeer) return
+  if (window.confirm(t('confirmClearChat'))) {
+    await store.clearActiveMessages()
+  }
+}
 
 onMounted(async () => {
   if (store.inTauri) {
@@ -181,6 +215,30 @@ function onDragLeave(e: DragEvent) {
 
         <div class="flex items-center gap-1.5">
           <Button
+            variant="ghost"
+            size="icon-sm"
+            :title="t('searchChat')"
+            @click="chatSearchOpen = !chatSearchOpen"
+          >
+            <Search class="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            :title="t('exportChat')"
+            @click="exportChatMarkdown"
+          >
+            <Download class="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            :title="t('clearChat')"
+            @click="handleClearChat"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+          </Button>
+          <Button
             v-if="store.selectedPeer.trust_state !== 'trusted'"
             size="sm"
             @click="store.startPair(store.selectedPeer)"
@@ -231,11 +289,28 @@ function onDragLeave(e: DragEvent) {
         </button>
       </div>
 
+      <!-- In-chat search bar -->
+      <div
+        v-if="chatSearchOpen"
+        class="flex items-center gap-2 border-b border-border bg-surface-elevated px-4 py-2"
+      >
+        <Search class="h-3.5 w-3.5 text-muted" />
+        <input
+          v-model="chatSearchText"
+          type="text"
+          :placeholder="t('searchChatPlaceholder')"
+          class="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+        />
+        <Button variant="ghost" size="icon-sm" @click="chatSearchText = ''; chatSearchOpen = false">
+          <X class="h-3.5 w-3.5" />
+        </Button>
+      </div>
+
       <!-- Messages Timeline -->
       <div ref="messageListEl" class="flex-1 overflow-y-auto px-5 py-4">
         <div class="mx-auto flex max-w-2xl flex-col gap-3">
           <div
-            v-for="msg in store.activeMessages"
+            v-for="msg in displayedMessages"
             :key="msg.msg_id"
             :class="cn('flex flex-col', msg.incoming ? 'items-start' : 'items-end')"
           >

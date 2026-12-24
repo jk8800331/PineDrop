@@ -1,0 +1,4 @@
+# Replace relay.example.com with your domain pointing to this server.
+relay.example.com {
+    reverse_proxy iroh-relay:3340
+}

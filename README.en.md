@@ -13,7 +13,9 @@ An open-source, cross-platform (**Windows & macOS**) LAN instant messenger and h
 - **Configurable download directory & safe migration**: Pick a folder natively and optionally move existing files (same-volume rename, cross-volume copy + remove, blocks nesting inside itself, auto-renames collisions).
 - **Desktop polish**: System tray close-to-tray, native OS notifications, subtle synthesized Web Audio chimes, light/dark themes, and **Chinese / English (`zh-CN` / `en`)** UI switching.
 - **AI Agent ready (CLI + MCP)**: Ships with the `pinedrop` CLI and a built-in **MCP stdio server** so local AI agents (Claude Desktop, Cursor, Antigravity, OpenCode, etc.) can send/receive messages and files directly.
-- **Reserved relay hook**: Runs in `LanOnly` mode by default while keeping `RelayConfig` (`LanOnly` / `Hybrid` / `RelayOnly`) ready for future self-hosted `iroh-relay` deployments.
+- **Optional self-hosted relay**: Defaults to `LanOnly`. Settings now support `LanOnly` / `Hybrid` / `RelayOnly` and custom `iroh-relay` URLs; see [deploy/](deploy/) for a ready-to-run Docker Compose setup.
+- **LAN Toolbox**: Built-in **Phone QR Drop** server (scan QR in any mobile browser to upload/download without installing an app), **multi-peer broadcast**, and **manual IP probe / direct address connect** for strict corporate Wi-Fi.
+- **Power-user polish**: Unread badges + tray tooltip count, launch on startup / start minimized to tray, in-chat search / Markdown export / clear, transfer pause/resume + upload speed limit, **BLAKE3 instant-send dedup**, and open/reveal completed files.
 
 ## Quick Start
 

@@ -1,36 +1,54 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { locale, setLocale, t } from '@/lib/i18n'
 import {
   ipcAcceptTransfer,
+  ipcBroadcastText,
   ipcCancelTransfer,
   ipcChangeDownloadDir,
+  ipcClearMessages,
+  ipcGetAutostartEnabled,
+  ipcGetDirectConnectUri,
   ipcGetPreferences,
   ipcGetProfile,
+  ipcGetRelayConfig,
   ipcListMessages,
   ipcListPeers,
+  ipcManualConnect,
   ipcOpenDownloadDir,
+  ipcOpenFile,
+  ipcPauseTransfer,
   ipcPickDownloadDir,
   ipcPickFiles,
   ipcPickFolderToSend,
   ipcRejectTransfer,
   ipcRequestPair,
   ipcRespondPair,
+  ipcResumeTransfer,
+  ipcRevealInFolder,
+  ipcSearchMessages,
   ipcSendClipboardImage,
   ipcSendFiles,
   ipcSendTestNotification,
   ipcSendText,
   ipcSetAutoAcceptFromTrusted,
+  ipcSetAutostartEnabled,
   ipcSetPreferences,
+  ipcSetRelayConfig,
+  ipcSetTrayUnreadCount,
+  ipcStartWebDrop,
+  ipcStopWebDrop,
   ipcSubscribeCoreEvents,
   ipcSubscribeTransferProgress,
   ipcUpdateNickname,
+  ipcWebDropStatus,
   isTauriRuntime,
   type CoreEvent,
   type DownloadDirChangeResult,
   type TransferProgressPayload,
   type UserPreferences,
+  type WebDropStatus,
 } from '@/lib/ipc'
-import { locale, setLocale, t } from '@/lib/i18n'
 import {
   playMessageSound,
   playPairSound,
@@ -57,7 +75,7 @@ export const useAppStore = defineStore('app', () => {
 
   const profile = ref<LocalProfile>({
     endpoint_id: '',
-    nickname: '加载中…',
+    nickname: '…',
     os: 'windows',
     fingerprint: '----',
     download_dir: '',
@@ -66,6 +84,9 @@ export const useAppStore = defineStore('app', () => {
   const autoAcceptFromTrusted = ref(false)
   const notifyEnabled = ref(true)
   const soundEnabled = ref(true)
+  const startMinimized = ref(false)
+  const bandwidthLimitMbps = ref(0)
+  const autostartEnabled = ref(false)
   const relayConfig = ref<RelayConfig>({
     mode: 'lan_only',
     relay_urls: [],
@@ -76,10 +97,19 @@ export const useAppStore = defineStore('app', () => {
   const searchQuery = ref('')
   const selectedPeerId = ref<string | null>(null)
   const messagesByPeer = ref<Record<string, ChatMessage[]>>({})
+  const unreadByPeer = ref<Record<string, number>>({})
   const transfers = ref<TransferTask[]>([])
+  const webdropStatus = ref<WebDropStatus>({
+    running: false,
+    url: null,
+    port: null,
+    token: null,
+  })
 
   const transferDrawerOpen = ref(true)
   const settingsOpen = ref(false)
+  const toolsOpen = ref(false)
+  const toolsTab = ref<'qr' | 'broadcast' | 'manual'>('qr')
   const activeChallenge = ref<PairingChallenge | null>(null)
 
   const filteredPeers = computed(() => {
@@ -112,9 +142,21 @@ export const useAppStore = defineStore('app', () => {
   const activeTransferCount = computed(
     () =>
       transfers.value.filter(
-        (t) => t.status === 'transferring' || t.status === 'offered' || t.status === 'pending',
+        (t) =>
+          t.status === 'transferring' ||
+          t.status === 'offered' ||
+          t.status === 'pending' ||
+          t.status === 'paused',
       ).length,
   )
+
+  const totalUnread = computed(() =>
+    Object.values(unreadByPeer.value).reduce((sum, n) => sum + n, 0),
+  )
+
+  function syncTrayUnread() {
+    void ipcSetTrayUnreadCount(totalUnread.value)
+  }
 
   function applyTheme(next: 'light' | 'dark') {
     theme.value = next
@@ -123,6 +165,11 @@ export const useAppStore = defineStore('app', () => {
 
   function toggleTheme() {
     applyTheme(theme.value === 'dark' ? 'light' : 'dark')
+  }
+
+  function openTools(tab: 'qr' | 'broadcast' | 'manual' = 'qr') {
+    toolsTab.value = tab
+    toolsOpen.value = true
   }
 
   function upsertPeer(incoming: PeerInfo) {
@@ -164,6 +211,10 @@ export const useAppStore = defineStore('app', () => {
         }
         if (!messagesByPeer.value[msg.peer_id].some((m) => m.msg_id === msg.msg_id)) {
           messagesByPeer.value[msg.peer_id].push(msg)
+          if (msg.peer_id !== selectedPeerId.value) {
+            unreadByPeer.value[msg.peer_id] = (unreadByPeer.value[msg.peer_id] ?? 0) + 1
+            syncTrayUnread()
+          }
           if (soundEnabled.value) playMessageSound()
         }
         break
@@ -176,7 +227,7 @@ export const useAppStore = defineStore('app', () => {
       }
       case 'transfer_offered': {
         const p = event.payload
-        if (!transfers.value.some((t) => t.task_id === p.task_id)) {
+        if (!transfers.value.some((tr) => tr.task_id === p.task_id)) {
           transfers.value.unshift({
             task_id: p.task_id,
             peer_id: p.peer_id,
@@ -199,19 +250,25 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function handleTransferProgress(p: TransferProgressPayload) {
-    const existing = transfers.value.find((t) => t.task_id === p.task_id)
+    const existing = transfers.value.find((tr) => tr.task_id === p.task_id)
     if (existing) {
       const justFinished = existing.status !== 'completed' && p.status === 'completed'
-      existing.bytes_done = p.bytes_done
+      if (p.bytes_done > 0 || p.status !== 'paused') {
+        existing.bytes_done = p.bytes_done
+      }
       existing.total_bytes = p.total_bytes
       existing.speed_bps = p.speed_bps
       existing.status = p.status
+      if (p.saved_path) existing.saved_path = p.saved_path
       if (justFinished && soundEnabled.value) {
         playTransferCompleteSound()
       }
     } else {
       const peerName =
-        peers.value.find((peer) => peer.endpoint_id === p.peer_id)?.nickname ?? '局域网设备'
+        p.peer_id === 'webdrop-mobile'
+          ? 'Mobile QR'
+          : (peers.value.find((peer) => peer.endpoint_id === p.peer_id)?.nickname ??
+            t('defaultPeerName'))
       transfers.value.unshift({
         task_id: p.task_id,
         peer_id: p.peer_id,
@@ -224,7 +281,11 @@ export const useAppStore = defineStore('app', () => {
         speed_bps: p.speed_bps,
         status: p.status,
         created_at_ms: Date.now(),
+        saved_path: p.saved_path ?? null,
       })
+      if (p.status === 'completed' && soundEnabled.value) {
+        playTransferCompleteSound()
+      }
     }
   }
 
@@ -236,6 +297,11 @@ export const useAppStore = defineStore('app', () => {
     autoAcceptFromTrusted.value = prefs.auto_accept_from_trusted
     notifyEnabled.value = prefs.notify_enabled
     soundEnabled.value = prefs.sound_enabled
+    startMinimized.value = prefs.start_minimized
+    bandwidthLimitMbps.value = prefs.bandwidth_limit_mbps
+    autostartEnabled.value = await ipcGetAutostartEnabled()
+    relayConfig.value = await ipcGetRelayConfig()
+    webdropStatus.value = await ipcWebDropStatus()
     peers.value = await ipcListPeers()
 
     if (!inTauri.value) {
@@ -267,6 +333,10 @@ export const useAppStore = defineStore('app', () => {
 
   async function selectPeer(peerId: string) {
     selectedPeerId.value = peerId
+    if (unreadByPeer.value[peerId]) {
+      unreadByPeer.value[peerId] = 0
+      syncTrayUnread()
+    }
     if (!messagesByPeer.value[peerId]) {
       messagesByPeer.value[peerId] = await ipcListMessages(peerId)
     }
@@ -315,6 +385,40 @@ export const useAppStore = defineStore('app', () => {
       messagesByPeer.value[peerId] = []
     }
     messagesByPeer.value[peerId].push(msg)
+  }
+
+  async function searchActiveMessages(query: string): Promise<ChatMessage[]> {
+    if (!selectedPeerId.value) return []
+    if (!query.trim()) return activeMessages.value
+    return ipcSearchMessages(selectedPeerId.value, query)
+  }
+
+  async function clearActiveMessages() {
+    const pid = selectedPeerId.value
+    if (!pid) return
+    await ipcClearMessages(pid)
+    messagesByPeer.value[pid] = []
+  }
+
+  async function broadcastText(peerIds: string[], text: string): Promise<number> {
+    const cleaned = text.trim()
+    if (!cleaned || peerIds.length === 0) return 0
+    const sent = await ipcBroadcastText(peerIds, cleaned)
+    for (const msg of sent) {
+      if (!messagesByPeer.value[msg.peer_id]) {
+        messagesByPeer.value[msg.peer_id] = []
+      }
+      messagesByPeer.value[msg.peer_id].push(msg)
+    }
+    return sent.length
+  }
+
+  async function getDirectConnectUri(): Promise<string> {
+    return ipcGetDirectConnectUri()
+  }
+
+  async function manualConnect(target: string, nicknameHint?: string): Promise<string> {
+    return ipcManualConnect(target, nicknameHint)
   }
 
   async function pickAndSendFilesNative() {
@@ -425,12 +529,12 @@ export const useAppStore = defineStore('app', () => {
       },
     })
 
-    // In browser preview mode, simulate throttled 100ms progress ticks like Tauri Channel.
     if (!inTauri.value) {
-      const target = transfers.value.find((t) => t.task_id === taskId)
+      const target = transfers.value.find((tr) => tr.task_id === taskId)
       if (!target) return
       const chunkPerTick = Math.max(Math.ceil(total / 26), 128 * 1024)
       const timer = window.setInterval(() => {
+        if (target.status === 'paused') return
         if (target.status !== 'transferring') {
           window.clearInterval(timer)
           return
@@ -449,26 +553,57 @@ export const useAppStore = defineStore('app', () => {
 
   async function acceptTransfer(taskId: string) {
     await ipcAcceptTransfer(taskId)
-    const t = transfers.value.find((item) => item.task_id === taskId)
-    if (t) t.status = 'transferring'
+    const tr = transfers.value.find((item) => item.task_id === taskId)
+    if (tr) tr.status = 'transferring'
   }
 
   async function rejectTransfer(taskId: string) {
     await ipcRejectTransfer(taskId)
-    const t = transfers.value.find((item) => item.task_id === taskId)
-    if (t) {
-      t.status = 'rejected'
-      t.speed_bps = 0
+    const tr = transfers.value.find((item) => item.task_id === taskId)
+    if (tr) {
+      tr.status = 'rejected'
+      tr.speed_bps = 0
+    }
+  }
+
+  async function pauseTransfer(taskId: string) {
+    await ipcPauseTransfer(taskId)
+    const tr = transfers.value.find((item) => item.task_id === taskId)
+    if (tr && tr.status === 'transferring') {
+      tr.status = 'paused'
+      tr.speed_bps = 0
+    }
+  }
+
+  async function resumeTransfer(taskId: string) {
+    await ipcResumeTransfer(taskId)
+    const tr = transfers.value.find((item) => item.task_id === taskId)
+    if (tr && tr.status === 'paused') {
+      tr.status = 'transferring'
     }
   }
 
   async function cancelTransfer(taskId: string) {
     await ipcCancelTransfer(taskId)
-    const t = transfers.value.find((item) => item.task_id === taskId)
-    if (t && (t.status === 'transferring' || t.status === 'offered' || t.status === 'pending')) {
-      t.status = 'cancelled'
-      t.speed_bps = 0
+    const tr = transfers.value.find((item) => item.task_id === taskId)
+    if (
+      tr &&
+      (tr.status === 'transferring' ||
+        tr.status === 'offered' ||
+        tr.status === 'pending' ||
+        tr.status === 'paused')
+    ) {
+      tr.status = 'cancelled'
+      tr.speed_bps = 0
     }
+  }
+
+  async function openFile(path: string) {
+    await ipcOpenFile(path)
+  }
+
+  async function revealInFolder(path: string) {
+    await ipcRevealInFolder(path)
   }
 
   async function pickDownloadDir(): Promise<string | null> {
@@ -493,7 +628,25 @@ export const useAppStore = defineStore('app', () => {
     autoAcceptFromTrusted.value = prefs.auto_accept_from_trusted
     notifyEnabled.value = prefs.notify_enabled
     soundEnabled.value = prefs.sound_enabled
+    startMinimized.value = prefs.start_minimized
+    bandwidthLimitMbps.value = prefs.bandwidth_limit_mbps
     await ipcSetPreferences(prefs)
+  }
+
+  async function saveAutostart(enabled: boolean) {
+    autostartEnabled.value = await ipcSetAutostartEnabled(enabled)
+  }
+
+  async function saveRelayConfig(cfg: RelayConfig) {
+    relayConfig.value = await ipcSetRelayConfig(cfg)
+  }
+
+  async function toggleWebDrop() {
+    if (webdropStatus.value.running) {
+      webdropStatus.value = await ipcStopWebDrop()
+    } else {
+      webdropStatus.value = await ipcStartWebDrop()
+    }
   }
 
   async function testNotificationAndSound() {
@@ -509,7 +662,7 @@ export const useAppStore = defineStore('app', () => {
 
   function clearCompletedTransfers() {
     transfers.value = transfers.value.filter(
-      (t) => t.status !== 'completed' && t.status !== 'cancelled' && t.status !== 'rejected',
+      (tr) => tr.status !== 'completed' && tr.status !== 'cancelled' && tr.status !== 'rejected',
     )
   }
 
@@ -521,6 +674,9 @@ export const useAppStore = defineStore('app', () => {
     autoAcceptFromTrusted,
     notifyEnabled,
     soundEnabled,
+    startMinimized,
+    bandwidthLimitMbps,
+    autostartEnabled,
     relayConfig,
     peers,
     searchQuery,
@@ -529,20 +685,31 @@ export const useAppStore = defineStore('app', () => {
     trustedPeers,
     discoveredPeers,
     activeMessages,
+    unreadByPeer,
+    totalUnread,
     transfers,
     activeTransferCount,
+    webdropStatus,
     transferDrawerOpen,
     settingsOpen,
+    toolsOpen,
+    toolsTab,
     activeChallenge,
     init,
     toggleTheme,
     applyTheme,
+    openTools,
     selectPeer,
     updateNickname,
     startPair,
     confirmPair,
     unpairPeer,
     sendText,
+    searchActiveMessages,
+    clearActiveMessages,
+    broadcastText,
+    getDirectConnectUri,
+    manualConnect,
     pickAndSendFilesNative,
     pickAndSendFolderNative,
     sendFilePathsNative,
@@ -550,11 +717,18 @@ export const useAppStore = defineStore('app', () => {
     queueFileTransfer,
     acceptTransfer,
     rejectTransfer,
+    pauseTransfer,
+    resumeTransfer,
     cancelTransfer,
+    openFile,
+    revealInFolder,
     pickDownloadDir,
     changeDownloadDir,
     setAutoAccept,
     savePreferences,
+    saveAutostart,
+    saveRelayConfig,
+    toggleWebDrop,
     testNotificationAndSound,
     openDownloadDir,
     clearCompletedTransfers,

@@ -81,6 +81,25 @@ pub async fn send_beacon(socket: &UdpSocket, beacon: &DiscoveryBeacon) {
     }
 }
 
+/// Send a unicast discovery probe directly to a target LAN IP (for networks blocking broadcast/multicast).
+pub async fn send_beacon_to(socket: &UdpSocket, beacon: &DiscoveryBeacon, ip: IpAddr) {
+    let Ok(payload) = serde_json::to_vec(beacon) else {
+        return;
+    };
+    let target = SocketAddr::new(ip, DISCOVERY_PORT);
+    let _ = socket.send_to(&payload, target).await;
+}
+
+/// Best-effort local IPv4 address used for LAN connectivity hints and QR codes.
+pub fn detect_local_ipv4() -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() => Some(IpAddr::V4(v4)),
+        _ => None,
+    }
+}
+
 /// Parse an incoming UDP datagram into a `DiscoveredPeer` if it matches our magic.
 pub fn parse_beacon(bytes: &[u8], from: SocketAddr) -> Option<DiscoveredPeer> {
     let beacon: DiscoveryBeacon = serde_json::from_slice(bytes).ok()?;

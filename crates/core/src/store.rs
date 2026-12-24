@@ -74,6 +74,12 @@ impl LocalStore {
                 target_dir TEXT,
                 updated_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS file_index (
+                blake3_hex TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             "#,
         )
         .execute(&self.pool)
@@ -215,23 +221,106 @@ impl LocalStore {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .map(
-                |(msg_id, peer_id, incoming, text, ts_ms, status, reply_to)| {
-                    let parsed_status =
-                        serde_json::from_str(&format!("\"{status}\"")).unwrap_or(AckStatus::Sent);
-                    StoredMessage {
-                        msg_id,
-                        peer_id,
-                        incoming: incoming != 0,
-                        text,
-                        ts_ms,
-                        status: parsed_status,
-                        reply_to,
-                    }
-                },
-            )
-            .collect())
+        Ok(rows_to_messages(rows))
     }
+
+    pub async fn search_messages(
+        &self,
+        peer_id: &str,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<StoredMessage>> {
+        let pattern = format!("%{}%", query.trim());
+        let rows: Vec<(String, String, i64, String, i64, String, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT msg_id, peer_id, incoming, text, ts_ms, status, reply_to
+            FROM messages
+            WHERE peer_id = ?1 AND text LIKE ?2
+            ORDER BY ts_ms DESC
+            LIMIT ?3
+            "#,
+        )
+        .bind(peer_id)
+        .bind(pattern)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows_to_messages(rows))
+    }
+
+    pub async fn clear_messages(&self, peer_id: &str) -> Result<u64> {
+        let done = sqlx::query("DELETE FROM messages WHERE peer_id = ?1")
+            .bind(peer_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    pub async fn index_file(
+        &self,
+        blake3_hex: &str,
+        file_path: &Path,
+        size: u64,
+        now_ms: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO file_index (blake3_hex, file_path, size, updated_at_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(blake3_hex) DO UPDATE SET
+                file_path = excluded.file_path,
+                size = excluded.size,
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+        )
+        .bind(blake3_hex)
+        .bind(file_path.to_string_lossy().to_string())
+        .bind(size as i64)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn lookup_indexed_file(
+        &self,
+        blake3_hex: &str,
+        expected_size: u64,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let row: Option<(String, i64)> =
+            sqlx::query_as("SELECT file_path, size FROM file_index WHERE blake3_hex = ?1")
+                .bind(blake3_hex)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some((path_str, size)) = row {
+            let pb = std::path::PathBuf::from(path_str);
+            if size as u64 == expected_size && pb.is_file() {
+                return Ok(Some(pb));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn rows_to_messages(
+    rows: Vec<(String, String, i64, String, i64, String, Option<String>)>,
+) -> Vec<StoredMessage> {
+    rows.into_iter()
+        .map(
+            |(msg_id, peer_id, incoming, text, ts_ms, status, reply_to)| {
+                let parsed_status =
+                    serde_json::from_str(&format!("\"{status}\"")).unwrap_or(AckStatus::Sent);
+                StoredMessage {
+                    msg_id,
+                    peer_id,
+                    incoming: incoming != 0,
+                    text,
+                    ts_ms,
+                    status: parsed_status,
+                    reply_to,
+                }
+            },
+        )
+        .collect()
 }

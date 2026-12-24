@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import { useI18n, type Locale } from '@/lib/i18n'
+import type { RelayModeConfig } from '@/lib/types'
 import { formatBytes } from '@/lib/utils'
 import { useAppStore } from '@/stores/app'
 
@@ -15,6 +16,11 @@ const dirDraft = ref(store.profile.download_dir)
 const autoAcceptDraft = ref(store.autoAcceptFromTrusted)
 const notifyDraft = ref(store.notifyEnabled)
 const soundDraft = ref(store.soundEnabled)
+const startMinDraft = ref(store.startMinimized)
+const bwLimitDraft = ref(store.bandwidthLimitMbps)
+const autostartDraft = ref(store.autostartEnabled)
+const relayModeDraft = ref<RelayModeConfig>(store.relayConfig.mode)
+const relayUrlDraft = ref(store.relayConfig.relay_urls[0] ?? '')
 const migrateExisting = ref(true)
 const saving = ref(false)
 const testing = ref(false)
@@ -33,6 +39,11 @@ watch(
       autoAcceptDraft.value = store.autoAcceptFromTrusted
       notifyDraft.value = store.notifyEnabled
       soundDraft.value = store.soundEnabled
+      startMinDraft.value = store.startMinimized
+      bwLimitDraft.value = store.bandwidthLimitMbps
+      autostartDraft.value = store.autostartEnabled
+      relayModeDraft.value = store.relayConfig.mode
+      relayUrlDraft.value = store.relayConfig.relay_urls[0] ?? ''
       migrateExisting.value = true
       feedback.value = null
     }
@@ -58,6 +69,8 @@ async function handleTestNotify() {
       auto_accept_from_trusted: autoAcceptDraft.value,
       notify_enabled: notifyDraft.value,
       sound_enabled: soundDraft.value,
+      start_minimized: startMinDraft.value,
+      bandwidth_limit_mbps: Math.max(0, Number(bwLimitDraft.value) || 0),
     })
     await store.testNotificationAndSound()
     feedback.value = {
@@ -83,6 +96,16 @@ async function save() {
       auto_accept_from_trusted: autoAcceptDraft.value,
       notify_enabled: notifyDraft.value,
       sound_enabled: soundDraft.value,
+      start_minimized: startMinDraft.value,
+      bandwidth_limit_mbps: Math.max(0, Number(bwLimitDraft.value) || 0),
+    })
+    if (store.inTauri) {
+      await store.saveAutostart(autostartDraft.value)
+    }
+    await store.saveRelayConfig({
+      mode: relayModeDraft.value,
+      relay_urls: relayUrlDraft.value.trim() ? [relayUrlDraft.value.trim()] : [],
+      auth_token: null,
     })
 
     if (dirChanged.value) {
@@ -236,6 +259,41 @@ async function save() {
           </label>
         </div>
 
+        <!-- Startup & Speed Limit -->
+        <div class="space-y-2 rounded-xl border border-border bg-surface-elevated p-3">
+          <label class="flex cursor-pointer items-center justify-between text-xs">
+            <div>
+              <div class="font-medium">{{ t('autostartTitle') }}</div>
+              <div class="text-[11px] text-muted">{{ t('autostartDesc') }}</div>
+            </div>
+            <input
+              v-model="autostartDraft"
+              type="checkbox"
+              class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
+          <label class="flex cursor-pointer items-center justify-between border-t border-border pt-2 text-xs">
+            <div>
+              <div class="font-medium">{{ t('startMinimizedTitle') }}</div>
+              <div class="text-[11px] text-muted">{{ t('startMinimizedDesc') }}</div>
+            </div>
+            <input
+              v-model="startMinDraft"
+              type="checkbox"
+              class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
+          <div class="flex items-center justify-between gap-3 border-t border-border pt-2 text-xs">
+            <span class="font-medium">{{ t('bwLimitLabel') }}</span>
+            <input
+              v-model.number="bwLimitDraft"
+              type="number"
+              min="0"
+              class="h-7 w-20 rounded-md border border-border bg-surface px-2 text-right font-mono text-xs focus:border-accent focus:outline-none"
+            />
+          </div>
+        </div>
+
         <label class="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-surface-elevated px-3.5 py-2.5">
           <div>
             <div class="text-xs font-medium">{{ t('autoAcceptTitle') }}</div>
@@ -248,18 +306,36 @@ async function save() {
           />
         </label>
 
-        <!-- Reserved Relay Server Section -->
-        <div class="rounded-xl border border-dashed border-border-strong bg-surface-muted/40 p-3.5">
+        <!-- Configurable Self-hosted Relay Server Section -->
+        <div class="space-y-2.5 rounded-xl border border-border bg-surface-elevated p-3.5">
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2 text-xs font-medium">
-              <Server class="h-4 w-4 text-muted" />
+              <Server class="h-4 w-4 text-accent" />
               <span>{{ t('relayTitle') }}</span>
             </div>
-            <Badge>{{ t('relayReservedBadge') }}</Badge>
+            <Badge variant="default">iroh-relay</Badge>
           </div>
-          <p class="mt-1.5 text-[11px] leading-relaxed text-muted">
-            {{ t('relayDescBefore') }}<code class="font-mono text-foreground">LanOnly</code>{{ t('relayDescMid') }}<code class="font-mono text-foreground">RelayConfig</code>{{ t('relayDescAfter') }}
-          </p>
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="text-muted">{{ t('relayModeLabel') }}</span>
+            <select
+              v-model="relayModeDraft"
+              class="h-8 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-accent focus:outline-none"
+            >
+              <option value="lan_only">{{ t('relayModeLanOnly') }}</option>
+              <option value="hybrid">{{ t('relayModeHybrid') }}</option>
+              <option value="relay_only">{{ t('relayModeRelayOnly') }}</option>
+            </select>
+          </div>
+          <div v-if="relayModeDraft !== 'lan_only'">
+            <label class="text-[11px] text-muted">{{ t('relayUrlLabel') }}</label>
+            <input
+              v-model="relayUrlDraft"
+              type="text"
+              placeholder="https://relay.example.com"
+              class="mt-1 h-8 w-full rounded-md border border-border bg-surface px-2.5 font-mono text-xs focus:border-accent focus:outline-none"
+            />
+          </div>
+          <p class="text-[11px] leading-relaxed text-muted">{{ t('relayRestartHint') }}</p>
         </div>
 
         <div
