@@ -2,23 +2,26 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use lan_im_proto::{sanitize_rel_path, FileOfferItem};
-use tokio::io::AsyncReadExt;
 
-/// Compute BLAKE3 digest for a local file without loading it fully into memory.
+/// Compute BLAKE3 digest for a local file on a blocking worker thread so large files
+/// never stall Tokio's async network/event runtime.
 pub async fn hash_file_blake3(path: &Path) -> Result<[u8; 32]> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("failed to open file for hashing: {}", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<[u8; 32]> {
+        let mut file = std::fs::File::open(&owned)
+            .with_context(|| format!("failed to open file for hashing: {}", owned.display()))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; 2 * 1024 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        hasher.update(&buf[..n]);
-    }
-    Ok(*hasher.finalize().as_bytes())
+        Ok(*hasher.finalize().as_bytes())
+    })
+    .await?
 }
 
 /// Resolve a safe destination path inside `download_dir`, deduplicating filenames if needed.

@@ -24,7 +24,7 @@ use crate::pairing::PairingChallenge;
 use crate::store::{LocalStore, StoredMessage};
 use crate::transfer::{
     collect_transfer_paths, hash_file_blake3, migrate_download_dir, part_file_path,
-    resolve_safe_target, total_offer_bytes, DownloadDirChangeResult,
+    resolve_safe_target, DownloadDirChangeResult,
 };
 
 const PEER_OFFLINE_TIMEOUT_MS: i64 = 12_000;
@@ -702,6 +702,7 @@ impl CoreEngine {
         peer_id: &str,
         frame: &ControlFrame,
     ) -> Result<Option<ControlFrame>> {
+        let expect_reply = matches!(frame, ControlFrame::ChatText { .. });
         let addr = *self
             .peer_addrs
             .read()
@@ -713,12 +714,17 @@ impl CoreEngine {
         write_ctrl_frame(&mut send, frame).await?;
         let _ = send.finish();
 
-        // Optional response frame (e.g., ChatAck).
-        let res =
+        // Only wait for a reply frame when the protocol expects one (e.g. ChatAck).
+        let res = if expect_reply {
             match tokio::time::timeout(Duration::from_secs(5), read_ctrl_frame(&mut recv)).await {
                 Ok(Ok(resp)) => Ok(Some(resp)),
                 _ => Ok(None),
-            };
+            }
+        } else {
+            // Brief grace wait so the receiver drains the frame before CONNECTION_CLOSE.
+            let _ = tokio::time::timeout(Duration::from_millis(80), conn.closed()).await;
+            Ok(None)
+        };
         conn.close(0u32.into(), b"done");
         res
     }
@@ -1387,6 +1393,40 @@ impl CoreEngine {
 
     pub async fn send_files(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<TransferProgress> {
         let expanded = collect_transfer_paths(&paths).await?;
+        if expanded.is_empty() {
+            anyhow::bail!("no valid files selected");
+        }
+        let total_bytes: u64 = expanded.iter().map(|(_, _, size)| *size).sum();
+        let task_id = Uuid::new_v4().to_string();
+        let preliminary_items: Vec<FileOfferItem> = expanded
+            .iter()
+            .map(|(_, rel_path, size)| FileOfferItem {
+                rel_path: rel_path.clone(),
+                size: *size,
+                blake3: None,
+            })
+            .collect();
+        let file_name = transfer_label(&preliminary_items);
+        let first_path = expanded
+            .first()
+            .map(|(p, _, _)| p.to_string_lossy().to_string());
+
+        // Emit immediate progress so even multi-GB files appear in the UI instantly while hashing.
+        let initial_progress = TransferProgress {
+            task_id: task_id.clone(),
+            peer_id: peer_id.to_string(),
+            file_name: file_name.clone(),
+            direction: "send".to_string(),
+            bytes_done: 0,
+            total_bytes,
+            speed_bps: 0,
+            status: TransferStatus::Pending,
+            saved_path: first_path.clone(),
+        };
+        let _ = self
+            .events
+            .send(CoreEvent::TransferProgress(initial_progress.clone()));
+
         let mut items = Vec::with_capacity(expanded.len());
         let mut local_paths = Vec::with_capacity(expanded.len());
         for (path, rel_path, size) in expanded {
@@ -1398,14 +1438,7 @@ impl CoreEngine {
             });
             local_paths.push(path);
         }
-        if items.is_empty() {
-            anyhow::bail!("no valid files selected");
-        }
-        let total_bytes = total_offer_bytes(&items);
-        let task_id = Uuid::new_v4().to_string();
-        let file_name = transfer_label(&items);
 
-        let first_path = local_paths.first().map(|p| p.to_string_lossy().to_string());
         self.transfers.write().await.insert(
             task_id.clone(),
             TransferEntry {
@@ -1431,7 +1464,7 @@ impl CoreEngine {
         )
         .await?;
 
-        Ok(TransferProgress {
+        let offered = TransferProgress {
             task_id,
             peer_id: peer_id.to_string(),
             file_name,
@@ -1441,7 +1474,11 @@ impl CoreEngine {
             speed_bps: 0,
             status: TransferStatus::Offered,
             saved_path: first_path,
-        })
+        };
+        let _ = self
+            .events
+            .send(CoreEvent::TransferProgress(offered.clone()));
+        Ok(offered)
     }
 
     pub async fn accept_transfer(&self, task_id: &str) -> Result<()> {

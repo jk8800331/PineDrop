@@ -285,6 +285,7 @@ export const useAppStore = defineStore('app', () => {
         created_at_ms: Date.now(),
         saved_path: p.saved_path ?? null,
       })
+      transferDrawerOpen.value = true
       if (p.status === 'completed' && soundEnabled.value) {
         playTransferCompleteSound()
       }
