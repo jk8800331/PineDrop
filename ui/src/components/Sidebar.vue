@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  Languages,
   Laptop,
   Monitor,
   Moon,
@@ -12,11 +13,13 @@ import {
 } from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
-import { useAppStore } from '@/stores/app'
+import { useI18n } from '@/lib/i18n'
 import type { PeerInfo } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { useAppStore } from '@/stores/app'
 
 const store = useAppStore()
+const { t, toggleLocale } = useI18n()
 
 function osIcon(peer: PeerInfo) {
   return peer.os === 'macos' ? Laptop : Monitor
@@ -42,17 +45,25 @@ function osLabel(os: PeerInfo['os']) {
           <div class="text-sm font-semibold tracking-tight text-foreground">PineDrop</div>
           <div class="flex items-center gap-1 text-[11px] text-muted">
             <Wifi class="h-3 w-3 text-accent" />
-            <span>仅局域网直连</span>
+            <span>{{ t('lanOnly') }}</span>
           </div>
         </div>
       </div>
 
       <div class="flex items-center gap-0.5">
-        <Button variant="ghost" size="icon-sm" :title="store.theme === 'dark' ? '切换浅色' : '切换深色'" @click="store.toggleTheme">
+        <Button variant="ghost" size="icon-sm" :title="t('toggleLang')" @click="toggleLocale">
+          <Languages class="h-4 w-4" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          :title="store.theme === 'dark' ? t('toggleThemeLight') : t('toggleThemeDark')"
+          @click="store.toggleTheme"
+        >
           <Sun v-if="store.theme === 'dark'" class="h-4 w-4" />
           <Moon v-else class="h-4 w-4" />
         </Button>
-        <Button variant="ghost" size="icon-sm" title="设置" @click="store.settingsOpen = true">
+        <Button variant="ghost" size="icon-sm" :title="t('settings')" @click="store.settingsOpen = true">
           <Settings class="h-4 w-4" />
         </Button>
       </div>
@@ -65,7 +76,7 @@ function osLabel(os: PeerInfo['os']) {
         <input
           v-model="store.searchQuery"
           type="text"
-          placeholder="搜索设备、IP 或指纹…"
+          :placeholder="t('searchPlaceholder')"
           class="h-8 w-full rounded-lg border border-border bg-surface-muted/60 pr-3 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus:border-accent focus:bg-surface focus:outline-none"
         />
       </div>
@@ -75,7 +86,7 @@ function osLabel(os: PeerInfo['os']) {
     <div class="flex-1 overflow-y-auto px-2 pb-3">
       <!-- Trusted / Paired -->
       <div class="px-2 pt-2 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground">
-        已配对设备 · {{ store.trustedPeers.length }}
+        {{ t('pairedDevices') }} · {{ store.trustedPeers.length }}
       </div>
       <button
         v-for="peer in store.trustedPeers"
@@ -110,14 +121,14 @@ function osLabel(os: PeerInfo['os']) {
           <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted tabular-nums">
             <span>{{ osLabel(peer.os) }}</span>
             <span class="text-border-strong">·</span>
-            <span class="truncate font-mono">{{ peer.ip_hint ?? '离线' }}</span>
+            <span class="truncate font-mono">{{ peer.ip_hint ?? t('offline') }}</span>
           </div>
         </div>
       </button>
 
       <!-- Discovered (Unpaired) -->
       <div class="mt-3 px-2 pt-2 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground">
-        局域网新发现 · {{ store.discoveredPeers.length }}
+        {{ t('discoveredDevices') }} · {{ store.discoveredPeers.length }}
       </div>
       <div
         v-for="peer in store.discoveredPeers"
@@ -155,16 +166,16 @@ function osLabel(os: PeerInfo['os']) {
           size="sm"
           @click="store.startPair(peer)"
         >
-          配对
+          {{ t('pair') }}
         </Button>
-        <Badge v-else variant="warning">待确认</Badge>
+        <Badge v-else variant="warning">{{ t('pending') }}</Badge>
       </div>
 
       <div
         v-if="store.trustedPeers.length === 0 && store.discoveredPeers.length === 0"
         class="px-3 py-8 text-center text-xs text-muted-foreground"
       >
-        未匹配到局域网设备
+        {{ t('noDevicesMatch') }}
       </div>
     </div>
 
@@ -174,12 +185,12 @@ function osLabel(os: PeerInfo['os']) {
         <div class="min-w-0">
           <div class="truncate text-xs font-medium text-foreground">{{ store.profile.nickname }}</div>
           <div class="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-muted tabular-nums">
-            <span>指纹 {{ store.profile.fingerprint }}</span>
+            <span>{{ t('fingerprint') }} {{ store.profile.fingerprint }}</span>
           </div>
         </div>
         <Badge variant="accent">
           <span class="h-1.5 w-1.5 rounded-full bg-accent" />
-          {{ store.inTauri ? '原生' : '预览' }}
+          {{ store.inTauri ? t('runtimeNative') : t('runtimePreview') }}
         </Badge>
       </div>
     </div>

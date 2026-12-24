@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   ArrowLeftRight,
   Check,
@@ -14,14 +15,15 @@ import {
   Unlink,
   X,
 } from 'lucide-vue-next'
-import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
-import { useAppStore } from '@/stores/app'
+import { useI18n } from '@/lib/i18n'
 import { cn, formatBytes, formatTime } from '@/lib/utils'
+import { useAppStore } from '@/stores/app'
 
 const store = useAppStore()
+const { t } = useI18n()
 const draft = ref('')
 const isDragging = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -143,10 +145,8 @@ function onDragLeave(e: DragEvent) {
       <div class="flex h-12 w-12 items-center justify-center rounded-xl border border-border bg-surface text-muted">
         <ArrowLeftRight class="h-5 w-5" />
       </div>
-      <h2 class="mt-4 text-sm font-semibold">选择一台局域网设备开始通信</h2>
-      <p class="mt-1 max-w-xs text-xs text-muted">
-        支持 Windows 与 macOS 直连聊天和文件/文件夹传输，首次连接需完成 6 位校验码配对。
-      </p>
+      <h2 class="mt-4 text-sm font-semibold">{{ t('emptyTitle') }}</h2>
+      <p class="mt-1 max-w-xs text-xs text-muted">{{ t('emptyDesc') }}</p>
     </div>
 
     <template v-else>
@@ -162,15 +162,15 @@ function onDragLeave(e: DragEvent) {
               <h1 class="truncate text-sm font-semibold">{{ store.selectedPeer.nickname }}</h1>
               <Badge v-if="store.selectedPeer.trust_state === 'trusted'" variant="accent">
                 <ShieldCheck class="h-3 w-3" />
-                已配对信任
+                {{ t('pairedTrusted') }}
               </Badge>
               <Badge v-else variant="warning">
                 <ShieldAlert class="h-3 w-3" />
-                未配对
+                {{ t('unpaired') }}
               </Badge>
             </div>
             <div class="flex items-center gap-1.5 font-mono text-[11px] text-muted tabular-nums">
-              <span>{{ store.selectedPeer.online ? '局域网直连在线' : '离线' }}</span>
+              <span>{{ store.selectedPeer.online ? t('lanDirectOnline') : t('offline') }}</span>
               <span>·</span>
               <span>{{ store.selectedPeer.ip_hint ?? '—' }}</span>
               <span>·</span>
@@ -186,7 +186,7 @@ function onDragLeave(e: DragEvent) {
             @click="store.startPair(store.selectedPeer)"
           >
             <ShieldCheck class="h-3.5 w-3.5" />
-            发起配对
+            {{ t('initiatePair') }}
           </Button>
           <Button
             v-else
@@ -196,7 +196,7 @@ function onDragLeave(e: DragEvent) {
             @click="store.unpairPeer(store.selectedPeer.endpoint_id)"
           >
             <Unlink class="h-3.5 w-3.5" />
-            解除配对
+            {{ t('unpair') }}
           </Button>
 
           <Button
@@ -205,7 +205,7 @@ function onDragLeave(e: DragEvent) {
             @click="store.transferDrawerOpen = !store.transferDrawerOpen"
           >
             <ArrowLeftRight class="h-3.5 w-3.5" />
-            传输
+            {{ t('transfersBtn') }}
             <span
               v-if="store.activeTransferCount > 0"
               class="ml-0.5 rounded-full bg-accent px-1.5 text-[10px] font-semibold text-accent-foreground tabular-nums"
@@ -221,13 +221,13 @@ function onDragLeave(e: DragEvent) {
         v-if="store.selectedPeer.trust_state !== 'trusted'"
         class="flex items-center justify-between border-b border-warning/25 bg-warning-soft px-4 py-2 text-xs text-warning"
       >
-        <span>该设备尚未与本机配对。为防陌生人误传，请核对 6 位安全校验码后再传输文件。</span>
+        <span>{{ t('unpairedBanner') }}</span>
         <button
           type="button"
           class="font-medium underline underline-offset-2 cursor-pointer"
           @click="store.startPair(store.selectedPeer)"
         >
-          立即配对
+          {{ t('pairNow') }}
         </button>
       </div>
 
@@ -284,7 +284,9 @@ function onDragLeave(e: DragEvent) {
                       "
                     >
                       {{ formatBytes(msg.attachment.size) }}
-                      <span v-if="msg.attachment.item_count > 1"> · {{ msg.attachment.item_count }} 项</span>
+                      <span v-if="msg.attachment.item_count > 1">
+                        · {{ t('itemsCount', { n: msg.attachment.item_count }) }}
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -309,7 +311,7 @@ function onDragLeave(e: DragEvent) {
           <textarea
             v-model="draft"
             rows="2"
-            placeholder="输入消息，Enter 发送，支持 Ctrl+V 粘贴截图，或直接拖入文件/文件夹…"
+            :placeholder="t('composerPlaceholder')"
             class="w-full resize-none bg-transparent px-1.5 py-0.5 text-[13.5px] text-foreground placeholder:text-muted-foreground focus:outline-none"
             @keydown="handleKeydown"
             @paste="handlePaste"
@@ -319,24 +321,19 @@ function onDragLeave(e: DragEvent) {
               <input ref="fileInput" type="file" multiple class="hidden" @change="onFileSelected" />
               <Button variant="ghost" size="sm" @click="triggerFilePicker">
                 <Paperclip class="h-3.5 w-3.5" />
-                发送文件
+                {{ t('sendFile') }}
               </Button>
-              <Button
-                v-if="store.inTauri"
-                variant="ghost"
-                size="sm"
-                @click="triggerFolderPicker"
-              >
+              <Button v-if="store.inTauri" variant="ghost" size="sm" @click="triggerFolderPicker">
                 <FolderOpen class="h-3.5 w-3.5" />
-                发送文件夹
+                {{ t('sendFolder') }}
               </Button>
               <span class="hidden text-[11px] text-muted-foreground sm:inline">
-                局域网 QUIC 直传 · BLAKE3 校验
+                {{ t('directHint') }}
               </span>
             </div>
             <Button size="sm" :disabled="!draft.trim()" @click="handleSend">
               <Send class="h-3.5 w-3.5" />
-              发送
+              {{ t('send') }}
             </Button>
           </div>
         </div>
@@ -350,8 +347,10 @@ function onDragLeave(e: DragEvent) {
         <div class="flex h-14 w-14 items-center justify-center rounded-2xl bg-accent-soft text-accent">
           <FileUp class="h-7 w-7" />
         </div>
-        <p class="mt-3 text-sm font-semibold text-foreground">松开立即发送给 {{ store.selectedPeer.nickname }}</p>
-        <p class="mt-1 text-xs text-muted">支持大文件与多文件流式传输，内存占用恒定</p>
+        <p class="mt-3 text-sm font-semibold text-foreground">
+          {{ t('dropTitle', { name: store.selectedPeer.nickname }) }}
+        </p>
+        <p class="mt-1 text-xs text-muted">{{ t('dropDesc') }}</p>
       </div>
 
       <!-- Image Lightbox Preview -->
@@ -369,7 +368,7 @@ function onDragLeave(e: DragEvent) {
         </button>
         <img
           :src="previewImageUrl"
-          alt="图片预览"
+          :alt="t('imagePreviewAlt')"
           class="max-h-[88vh] max-w-[90vw] rounded-xl object-contain"
         />
       </div>

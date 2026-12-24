@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { ShieldCheck, X } from 'lucide-vue-next'
 import Button from '@/components/ui/Button.vue'
+import { useI18n } from '@/lib/i18n'
 import { useAppStore } from '@/stores/app'
 
 const store = useAppStore()
+const { t } = useI18n()
 </script>
 
 <template>
@@ -18,8 +20,8 @@ const store = useAppStore()
             <ShieldCheck class="h-5 w-5" />
           </div>
           <div>
-            <h2 class="text-sm font-semibold">局域网配对校验</h2>
-            <p class="text-xs text-muted">与 {{ store.activeChallenge.nickname }} 建立信任</p>
+            <h2 class="text-sm font-semibold">{{ t('pairTitle') }}</h2>
+            <p class="text-xs text-muted">{{ t('pairSubtitle', { name: store.activeChallenge.nickname }) }}</p>
           </div>
         </div>
         <Button variant="ghost" size="icon-sm" @click="store.confirmPair(false)">
@@ -27,9 +29,7 @@ const store = useAppStore()
         </Button>
       </div>
 
-      <p class="mt-4 text-xs leading-relaxed text-muted">
-        请确认双方屏幕显示的 6 位安全校验码完全一致，以防局域网中间人伪造身份：
-      </p>
+      <p class="mt-4 text-xs leading-relaxed text-muted">{{ t('pairDesc') }}</p>
 
       <div class="my-4 flex items-center justify-center rounded-xl border border-border bg-surface-muted py-4">
         <span class="font-mono text-3xl font-semibold tracking-[0.28em] text-foreground tabular-nums">
@@ -37,13 +37,11 @@ const store = useAppStore()
         </span>
       </div>
 
-      <p class="text-[11px] text-muted-foreground">
-        信任后将保存到本地 SQLite，后续聊天与传文件免重复验证，可随时解除配对。
-      </p>
+      <p class="text-[11px] text-muted-foreground">{{ t('pairNote') }}</p>
 
       <div class="mt-5 flex items-center justify-end gap-2">
-        <Button variant="outline" @click="store.confirmPair(false)">拒绝</Button>
-        <Button @click="store.confirmPair(true)">核对一致并信任</Button>
+        <Button variant="outline" @click="store.confirmPair(false)">{{ t('reject') }}</Button>
+        <Button @click="store.confirmPair(true)">{{ t('trustAndPair') }}</Button>
       </div>
     </div>
   </div>

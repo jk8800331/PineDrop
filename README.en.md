@@ -1,0 +1,50 @@
+# PineDrop
+
+[中文](README.md) | **English**
+
+An open-source, cross-platform (**Windows & macOS**) LAN instant messenger and high-speed file transfer app built by **慧松云 (Huisongyun)** — direct over your local network, drag-and-drop ready.
+
+## Features
+
+- **LAN-first P2P direct transfer**: Zero backend, zero login. Powered by **`iroh 1.7` (QUIC + TLS 1.3 E2EE)** and UDP multicast/broadcast auto-discovery.
+- **Local pairing trust**: First connection verifies a symmetric **6-digit SAS safety code** on both screens and persists trust in local SQLite.
+- **Chat + clipboard screenshots**: Encrypted 1v1 text messaging with `Delivered` ACKs, `Ctrl+V` / `Cmd+V` image pasting, inline thumbnails, and click-to-zoom lightbox preview.
+- **High-speed file & folder transfers**: Drag-and-drop files or folders (preserving relative paths), dedicated `ALPN_FILE` streams, 1 MiB chunked streaming, `.part` resume offsets, **BLAKE3 integrity verification**, path-traversal protection, and 100 ms throttled progress updates via Tauri `Channel`.
+- **Configurable download directory & safe migration**: Pick a folder natively and optionally move existing files (same-volume rename, cross-volume copy + remove, blocks nesting inside itself, auto-renames collisions).
+- **Desktop polish**: System tray close-to-tray, native OS notifications, subtle synthesized Web Audio chimes, light/dark themes, and **Chinese / English (`zh-CN` / `en`)** UI switching.
+- **AI Agent ready (CLI + MCP)**: Ships with the `pinedrop` CLI and a built-in **MCP stdio server** so local AI agents (Claude Desktop, Cursor, Antigravity, OpenCode, etc.) can send/receive messages and files directly.
+- **Reserved relay hook**: Runs in `LanOnly` mode by default while keeping `RelayConfig` (`LanOnly` / `Hybrid` / `RelayOnly`) ready for future self-hosted `iroh-relay` deployments.
+
+## Quick Start
+
+### UI Preview (Node.js & pnpm only)
+
+```bash
+cd ui
+pnpm install
+pnpm dev
+```
+
+### Full Build & Tests (Rust + Tauri v2)
+
+```bash
+cargo fmt --all -- --check
+cargo test -p lan-im-proto -p lan-im-core -p pinedrop-cli
+cargo check --workspace
+cargo build -p lan-im-desktop
+```
+
+### CLI & MCP Server
+
+```bash
+cargo build --release -p pinedrop-cli
+pinedrop status --json
+pinedrop peers --wait 3 --json
+pinedrop send-file "Alice-Mac" ./report.pdf --wait --json
+```
+
+See [docs/agent-mcp.md](docs/agent-mcp.md) for MCP client configuration examples.
+
+## License
+
+Open-sourced by **慧松云** under the [MIT License](LICENSE).
