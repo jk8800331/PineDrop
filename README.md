@@ -1,6 +1,6 @@
-# 飞传 PigeonLAN
+# 松传 PineDrop
 
-面向 **Windows & macOS** 的开源局域网即时聊天与高速文件传输工具（类飞鸽传书体验）。
+由 **慧松云** 工作室发起的开源、跨平台（**Windows & macOS**）局域网即时聊天与高速文件传输工具（类飞鸽传书体验）。
 
 - **局域网 P2P 直连优先**：零后台、零登录，打开即发现同局域网设备
 - **本地安全配对**：6 位 SAS 安全校验码核对后写入本地信任列表，防陌生人误传
@@ -10,6 +10,7 @@
 ## 目录结构
 
 ```text
+PineDrop/
 ├── Cargo.toml                  # Rust Workspace
 ├── crates/
 │   ├── proto/                  # 共享二进制协议帧与安全校验工具
@@ -62,4 +63,4 @@ cargo tauri dev
 
 ## 许可证
 
-基于 [MIT License](LICENSE) 开源。
+由 **慧松云** 开源维护，基于 [MIT License](LICENSE) 发布。
