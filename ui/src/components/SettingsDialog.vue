@@ -3,10 +3,13 @@ import { Bell, FolderOpen, Server, Volume2, X } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
+import { useI18n, type Locale } from '@/lib/i18n'
 import { formatBytes } from '@/lib/utils'
 import { useAppStore } from '@/stores/app'
 
 const store = useAppStore()
+const { locale, setLocale, t } = useI18n()
+
 const nicknameDraft = ref(store.profile.nickname)
 const dirDraft = ref(store.profile.download_dir)
 const autoAcceptDraft = ref(store.autoAcceptFromTrusted)
@@ -36,6 +39,10 @@ watch(
   },
 )
 
+function chooseLang(next: Locale) {
+  setLocale(next)
+}
+
 async function handlePickDir() {
   const picked = await store.pickDownloadDir()
   if (picked) {
@@ -47,7 +54,6 @@ async function handlePickDir() {
 async function handleTestNotify() {
   testing.value = true
   try {
-    // Play sound & send system toast using current draft choices.
     await store.savePreferences({
       auto_accept_from_trusted: autoAcceptDraft.value,
       notify_enabled: notifyDraft.value,
@@ -56,9 +62,7 @@ async function handleTestNotify() {
     await store.testNotificationAndSound()
     feedback.value = {
       type: 'ok',
-      text: store.inTauri
-        ? '已触发系统通知与提示音，请查看系统通知中心。'
-        : '已播放提示音（浏览器预览模式不弹出系统通知）。',
+      text: store.inTauri ? t('testSentNative') : t('testSentPreview'),
     }
   } catch (err) {
     feedback.value = {
@@ -84,10 +88,15 @@ async function save() {
     if (dirChanged.value) {
       const res = await store.changeDownloadDir(dirDraft.value, migrateExisting.value)
       if (migrateExisting.value) {
-        const skipped = res.skipped_files > 0 ? `，跳过 ${res.skipped_files} 项` : ''
+        const skipped =
+          res.skipped_files > 0 ? t('migratedSkipped', { n: res.skipped_files }) : ''
         feedback.value = {
           type: 'ok',
-          text: `保存目录已更新，已迁移 ${res.migrated_files} 个文件（${formatBytes(res.migrated_bytes)}）${skipped}`,
+          text: t('migratedSummary', {
+            files: res.migrated_files,
+            bytes: formatBytes(res.migrated_bytes),
+            skipped,
+          }),
         }
         return
       }
@@ -112,15 +121,42 @@ async function save() {
   >
     <div class="w-full max-w-md rounded-2xl border border-border bg-surface p-5">
       <div class="flex items-center justify-between border-b border-border pb-3">
-        <h2 class="text-sm font-semibold">本机设置</h2>
+        <h2 class="text-sm font-semibold">{{ t('settingsTitle') }}</h2>
         <Button variant="ghost" size="icon-sm" @click="store.settingsOpen = false">
           <X class="h-4 w-4" />
         </Button>
       </div>
 
-      <div class="mt-4 space-y-3.5 max-h-[68vh] overflow-y-auto pr-1">
+      <div class="mt-4 max-h-[68vh] space-y-3.5 overflow-y-auto pr-1">
+        <!-- Language Switcher -->
+        <div class="flex items-center justify-between">
+          <label class="text-xs font-medium text-muted">{{ t('languageLabel') }}</label>
+          <div class="flex items-center gap-1 rounded-lg border border-border bg-surface-muted p-0.5">
+            <button
+              type="button"
+              :class="[
+                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                locale === 'zh-CN' ? 'bg-surface text-foreground' : 'text-muted hover:text-foreground',
+              ]"
+              @click="chooseLang('zh-CN')"
+            >
+              中文
+            </button>
+            <button
+              type="button"
+              :class="[
+                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                locale === 'en' ? 'bg-surface text-foreground' : 'text-muted hover:text-foreground',
+              ]"
+              @click="chooseLang('en')"
+            >
+              English
+            </button>
+          </div>
+        </div>
+
         <div>
-          <label class="text-xs font-medium text-muted">设备显示昵称</label>
+          <label class="text-xs font-medium text-muted">{{ t('nicknameLabel') }}</label>
           <input
             v-model="nicknameDraft"
             type="text"
@@ -130,17 +166,17 @@ async function save() {
 
         <!-- Download Directory & Migration -->
         <div>
-          <label class="text-xs font-medium text-muted">文件保存目录</label>
+          <label class="text-xs font-medium text-muted">{{ t('downloadDirLabel') }}</label>
           <div class="mt-1.5 flex items-center gap-2">
             <input
               v-model="dirDraft"
               type="text"
-              placeholder="选择或输入保存目录…"
+              :placeholder="t('downloadDirPlaceholder')"
               class="h-9 min-w-0 flex-1 rounded-lg border border-border bg-surface-elevated px-3 font-mono text-xs text-foreground focus:border-accent focus:outline-none"
             />
             <Button variant="outline" size="sm" class="h-9 shrink-0" @click="handlePickDir">
               <FolderOpen class="h-3.5 w-3.5" />
-              浏览
+              {{ t('browse') }}
             </Button>
           </div>
 
@@ -154,8 +190,8 @@ async function save() {
               class="mt-0.5 h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
             />
             <span>
-              <span class="font-medium text-foreground">同时迁移旧目录中的已接收文件</span><br />
-              同盘瞬间移动，跨盘复制后删除原文件；同名文件自动编号避免覆盖。
+              <span class="font-medium text-foreground">{{ t('migrateCheckboxTitle') }}</span><br />
+              {{ t('migrateCheckboxDesc') }}
             </span>
           </label>
         </div>
@@ -165,17 +201,17 @@ async function save() {
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2 text-xs font-medium">
               <Bell class="h-3.5 w-3.5 text-accent" />
-              <span>系统通知与提示音</span>
+              <span>{{ t('notifySectionTitle') }}</span>
             </div>
             <Button variant="outline" size="sm" :disabled="testing" @click="handleTestNotify">
-              {{ testing ? '测试中…' : '试听/测试' }}
+              {{ testing ? t('testingNotifyBtn') : t('testNotifyBtn') }}
             </Button>
           </div>
 
           <label class="flex cursor-pointer items-center justify-between pt-1 text-xs">
             <div>
-              <div class="font-medium">系统消息通知</div>
-              <div class="text-[11px] text-muted">窗口未聚焦或收到配对/文件时弹窗提醒</div>
+              <div class="font-medium">{{ t('notifyToggleTitle') }}</div>
+              <div class="text-[11px] text-muted">{{ t('notifyToggleDesc') }}</div>
             </div>
             <input
               v-model="notifyDraft"
@@ -188,8 +224,8 @@ async function save() {
             <div class="flex items-center gap-1.5">
               <Volume2 class="h-3.5 w-3.5 text-muted" />
               <div>
-                <div class="font-medium">消息与传输提示音</div>
-                <div class="text-[11px] text-muted">新消息、配对请求与文件传输完成提示</div>
+                <div class="font-medium">{{ t('soundToggleTitle') }}</div>
+                <div class="text-[11px] text-muted">{{ t('soundToggleDesc') }}</div>
               </div>
             </div>
             <input
@@ -202,8 +238,8 @@ async function save() {
 
         <label class="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-surface-elevated px-3.5 py-2.5">
           <div>
-            <div class="text-xs font-medium">自动接收已配对设备文件</div>
-            <div class="text-[11px] text-muted">关闭时每次传文件都会弹窗确认</div>
+            <div class="text-xs font-medium">{{ t('autoAcceptTitle') }}</div>
+            <div class="text-[11px] text-muted">{{ t('autoAcceptDesc') }}</div>
           </div>
           <input
             v-model="autoAcceptDraft"
@@ -217,14 +253,12 @@ async function save() {
           <div class="flex items-center justify-between">
             <div class="flex items-center gap-2 text-xs font-medium">
               <Server class="h-4 w-4 text-muted" />
-              <span>服务器中转（跨网段）</span>
+              <span>{{ t('relayTitle') }}</span>
             </div>
-            <Badge>已预留 · 暂未启用</Badge>
+            <Badge>{{ t('relayReservedBadge') }}</Badge>
           </div>
           <p class="mt-1.5 text-[11px] leading-relaxed text-muted">
-            当前版本固定为 <code class="font-mono text-foreground">LanOnly</code> 模式，所有聊天与文件仅在本地局域网直连传输。底层
-            <code class="font-mono text-foreground">RelayConfig</code> 接口已预留，后续填入自建
-            <code class="font-mono text-foreground">iroh-relay</code> 地址即可启用跨网段中转。
+            {{ t('relayDescBefore') }}<code class="font-mono text-foreground">LanOnly</code>{{ t('relayDescMid') }}<code class="font-mono text-foreground">RelayConfig</code>{{ t('relayDescAfter') }}
           </p>
         </div>
 
@@ -243,10 +277,10 @@ async function save() {
 
       <div class="mt-5 flex justify-end gap-2">
         <Button variant="outline" @click="store.settingsOpen = false">
-          {{ feedback?.type === 'ok' ? '关闭' : '取消' }}
+          {{ feedback?.type === 'ok' ? t('close') : t('cancel') }}
         </Button>
         <Button :disabled="saving" @click="save">
-          {{ saving ? '正在保存/迁移…' : dirChanged && migrateExisting ? '保存并迁移' : '保存' }}
+          {{ saving ? t('saving') : dirChanged && migrateExisting ? t('saveAndMigrate') : t('save') }}
         </Button>
       </div>
     </div>

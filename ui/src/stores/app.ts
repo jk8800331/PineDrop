@@ -30,6 +30,7 @@ import {
   type TransferProgressPayload,
   type UserPreferences,
 } from '@/lib/ipc'
+import { locale, setLocale, t } from '@/lib/i18n'
 import {
   playMessageSound,
   playPairSound,
@@ -228,6 +229,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function init() {
+    setLocale(locale.value)
     applyTheme(theme.value)
     profile.value = await ipcGetProfile()
     const prefs = await ipcGetPreferences()
@@ -359,7 +361,7 @@ export const useAppStore = defineStore('app', () => {
         msg_id: `img-msg-${initial.task_id}`,
         peer_id: peer.endpoint_id,
         incoming: false,
-        text: `发送截图：${fileName}`,
+        text: t('sentScreenshot', { name: fileName }),
         ts_ms: Date.now(),
         status: 'delivered',
         attachment: {
@@ -384,7 +386,9 @@ export const useAppStore = defineStore('app', () => {
     const total = files.reduce((sum, f) => sum + Math.max(f.size, 1), 0)
     const taskId = `task-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`
     const label =
-      files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`
+      files.length === 1
+        ? files[0].name
+        : t('multiFileLabel', { name: files[0].name, n: files.length })
 
     const task: TransferTask = {
       task_id: taskId,
@@ -409,7 +413,7 @@ export const useAppStore = defineStore('app', () => {
       msg_id: `file-msg-${taskId}`,
       peer_id: peer.endpoint_id,
       incoming: false,
-      text: `发起局域网直传：${label}`,
+      text: t('startDirectTransfer', { name: label }),
       ts_ms: Date.now(),
       status: 'delivered',
       attachment: {
