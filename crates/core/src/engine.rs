@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
-use crate::config::{current_os, AppConfig, LocalProfile};
+use crate::config::{current_os, AppConfig, LocalProfile, UserPreferences};
 use crate::network::{
     bind_discovery_socket, parse_beacon, read_ctrl_frame, read_file_header, send_beacon,
     write_ctrl_frame, write_file_header, IrohNode,
@@ -120,6 +120,12 @@ impl CoreEngine {
         }
         if let Ok(Some(saved_auto)) = store.get_setting("auto_accept_from_trusted").await {
             config.auto_accept_from_trusted = saved_auto == "true";
+        }
+        if let Ok(Some(saved_notify)) = store.get_setting("notify_enabled").await {
+            config.notify_enabled = saved_notify != "false";
+        }
+        if let Ok(Some(saved_sound)) = store.get_setting("sound_enabled").await {
+            config.sound_enabled = saved_sound != "false";
         }
 
         let node = IrohNode::bind(&data_dir, config.relay.clone()).await?;
@@ -811,6 +817,64 @@ impl CoreEngine {
             let _ = self.store.set_setting("nickname", &trimmed).await;
         }
         p.clone()
+    }
+
+    pub async fn get_preferences(&self) -> UserPreferences {
+        let cfg = self.config.read().await;
+        UserPreferences {
+            auto_accept_from_trusted: cfg.auto_accept_from_trusted,
+            notify_enabled: cfg.notify_enabled,
+            sound_enabled: cfg.sound_enabled,
+        }
+    }
+
+    pub async fn set_preferences(&self, prefs: UserPreferences) -> Result<UserPreferences> {
+        {
+            let mut cfg = self.config.write().await;
+            cfg.auto_accept_from_trusted = prefs.auto_accept_from_trusted;
+            cfg.notify_enabled = prefs.notify_enabled;
+            cfg.sound_enabled = prefs.sound_enabled;
+        }
+        self.store
+            .set_setting(
+                "auto_accept_from_trusted",
+                if prefs.auto_accept_from_trusted {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .await?;
+        self.store
+            .set_setting(
+                "notify_enabled",
+                if prefs.notify_enabled {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .await?;
+        self.store
+            .set_setting(
+                "sound_enabled",
+                if prefs.sound_enabled { "true" } else { "false" },
+            )
+            .await?;
+        Ok(prefs)
+    }
+
+    pub async fn notify_enabled(&self) -> bool {
+        self.config.read().await.notify_enabled
+    }
+
+    pub async fn peer_nickname(&self, peer_id: &str) -> String {
+        self.peers
+            .read()
+            .await
+            .get(peer_id)
+            .map(|p| p.nickname.clone())
+            .unwrap_or_else(|| "局域网设备".to_string())
     }
 
     pub async fn set_auto_accept_from_trusted(&self, enabled: bool) -> Result<()> {

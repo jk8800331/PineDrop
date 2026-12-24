@@ -271,6 +271,36 @@ export async function ipcChangeDownloadDir(
   }
 }
 
+export interface UserPreferences {
+  auto_accept_from_trusted: boolean
+  notify_enabled: boolean
+  sound_enabled: boolean
+}
+
+export async function ipcGetPreferences(): Promise<UserPreferences> {
+  if (isTauriRuntime()) {
+    return invoke<UserPreferences>('get_preferences')
+  }
+  return {
+    auto_accept_from_trusted: false,
+    notify_enabled: true,
+    sound_enabled: true,
+  }
+}
+
+export async function ipcSetPreferences(prefs: UserPreferences): Promise<UserPreferences> {
+  if (isTauriRuntime()) {
+    return invoke<UserPreferences>('set_preferences', { prefs })
+  }
+  return prefs
+}
+
+export async function ipcSendTestNotification(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('send_test_notification')
+  }
+}
+
 export async function ipcSetAutoAcceptFromTrusted(enabled: boolean): Promise<void> {
   if (isTauriRuntime()) {
     await invoke('set_auto_accept_from_trusted', { enabled })

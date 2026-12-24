@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { FolderOpen, Server, X } from 'lucide-vue-next'
+import { Bell, FolderOpen, Server, Volume2, X } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
@@ -10,8 +10,11 @@ const store = useAppStore()
 const nicknameDraft = ref(store.profile.nickname)
 const dirDraft = ref(store.profile.download_dir)
 const autoAcceptDraft = ref(store.autoAcceptFromTrusted)
+const notifyDraft = ref(store.notifyEnabled)
+const soundDraft = ref(store.soundEnabled)
 const migrateExisting = ref(true)
 const saving = ref(false)
+const testing = ref(false)
 const feedback = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
 
 const dirChanged = computed(
@@ -25,6 +28,8 @@ watch(
       nicknameDraft.value = store.profile.nickname
       dirDraft.value = store.profile.download_dir
       autoAcceptDraft.value = store.autoAcceptFromTrusted
+      notifyDraft.value = store.notifyEnabled
+      soundDraft.value = store.soundEnabled
       migrateExisting.value = true
       feedback.value = null
     }
@@ -39,12 +44,42 @@ async function handlePickDir() {
   }
 }
 
+async function handleTestNotify() {
+  testing.value = true
+  try {
+    // Play sound & send system toast using current draft choices.
+    await store.savePreferences({
+      auto_accept_from_trusted: autoAcceptDraft.value,
+      notify_enabled: notifyDraft.value,
+      sound_enabled: soundDraft.value,
+    })
+    await store.testNotificationAndSound()
+    feedback.value = {
+      type: 'ok',
+      text: store.inTauri
+        ? '已触发系统通知与提示音，请查看系统通知中心。'
+        : '已播放提示音（浏览器预览模式不弹出系统通知）。',
+    }
+  } catch (err) {
+    feedback.value = {
+      type: 'err',
+      text: err instanceof Error ? err.message : String(err),
+    }
+  } finally {
+    testing.value = false
+  }
+}
+
 async function save() {
   saving.value = true
   feedback.value = null
   try {
     await store.updateNickname(nicknameDraft.value)
-    await store.setAutoAccept(autoAcceptDraft.value)
+    await store.savePreferences({
+      auto_accept_from_trusted: autoAcceptDraft.value,
+      notify_enabled: notifyDraft.value,
+      sound_enabled: soundDraft.value,
+    })
 
     if (dirChanged.value) {
       const res = await store.changeDownloadDir(dirDraft.value, migrateExisting.value)
@@ -83,7 +118,7 @@ async function save() {
         </Button>
       </div>
 
-      <div class="mt-4 space-y-4">
+      <div class="mt-4 space-y-3.5 max-h-[68vh] overflow-y-auto pr-1">
         <div>
           <label class="text-xs font-medium text-muted">设备显示昵称</label>
           <input
@@ -123,21 +158,49 @@ async function save() {
               同盘瞬间移动，跨盘复制后删除原文件；同名文件自动编号避免覆盖。
             </span>
           </label>
-
-          <div
-            v-if="feedback"
-            :class="[
-              'mt-2 rounded-lg px-3 py-2 text-[11px]',
-              feedback.type === 'ok'
-                ? 'bg-accent-soft text-accent'
-                : 'bg-danger-soft text-danger',
-            ]"
-          >
-            {{ feedback.text }}
-          </div>
         </div>
 
-        <div class="flex items-center justify-between rounded-xl border border-border bg-surface-elevated px-3.5 py-2.5">
+        <!-- Notifications & Sound -->
+        <div class="space-y-2 rounded-xl border border-border bg-surface-elevated p-3">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2 text-xs font-medium">
+              <Bell class="h-3.5 w-3.5 text-accent" />
+              <span>系统通知与提示音</span>
+            </div>
+            <Button variant="outline" size="sm" :disabled="testing" @click="handleTestNotify">
+              {{ testing ? '测试中…' : '试听/测试' }}
+            </Button>
+          </div>
+
+          <label class="flex cursor-pointer items-center justify-between pt-1 text-xs">
+            <div>
+              <div class="font-medium">系统消息通知</div>
+              <div class="text-[11px] text-muted">窗口未聚焦或收到配对/文件时弹窗提醒</div>
+            </div>
+            <input
+              v-model="notifyDraft"
+              type="checkbox"
+              class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
+
+          <label class="flex cursor-pointer items-center justify-between border-t border-border pt-2 text-xs">
+            <div class="flex items-center gap-1.5">
+              <Volume2 class="h-3.5 w-3.5 text-muted" />
+              <div>
+                <div class="font-medium">消息与传输提示音</div>
+                <div class="text-[11px] text-muted">新消息、配对请求与文件传输完成提示</div>
+              </div>
+            </div>
+            <input
+              v-model="soundDraft"
+              type="checkbox"
+              class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
+        </div>
+
+        <label class="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-surface-elevated px-3.5 py-2.5">
           <div>
             <div class="text-xs font-medium">自动接收已配对设备文件</div>
             <div class="text-[11px] text-muted">关闭时每次传文件都会弹窗确认</div>
@@ -147,7 +210,7 @@ async function save() {
             type="checkbox"
             class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
           />
-        </div>
+        </label>
 
         <!-- Reserved Relay Server Section -->
         <div class="rounded-xl border border-dashed border-border-strong bg-surface-muted/40 p-3.5">
@@ -163,6 +226,18 @@ async function save() {
             <code class="font-mono text-foreground">RelayConfig</code> 接口已预留，后续填入自建
             <code class="font-mono text-foreground">iroh-relay</code> 地址即可启用跨网段中转。
           </p>
+        </div>
+
+        <div
+          v-if="feedback"
+          :class="[
+            'rounded-lg px-3 py-2 text-[11px]',
+            feedback.type === 'ok'
+              ? 'bg-accent-soft text-accent'
+              : 'bg-danger-soft text-danger',
+          ]"
+        >
+          {{ feedback.text }}
         </div>
       </div>
 
