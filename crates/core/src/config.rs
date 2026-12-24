@@ -22,12 +22,31 @@ pub struct AppConfig {
     pub auto_accept_from_trusted: bool,
     pub notify_enabled: bool,
     pub sound_enabled: bool,
+    pub nudge_enabled: bool,
     pub start_minimized: bool,
     /// Bandwidth cap in MiB/s for outgoing transfers (0 = unlimited).
     pub bandwidth_limit_mbps: u32,
+    /// Send message shortcut mode: `"enter"` or `"ctrl_enter"`.
+    pub send_shortcut: String,
+    /// In-app screenshot shortcut (e.g. `"Ctrl+Shift+S"`, empty = disabled).
+    pub screenshot_shortcut: String,
+    /// In-app window nudge shortcut (e.g. `"Ctrl+Shift+D"`, empty = disabled).
+    pub nudge_shortcut: String,
     /// Reserved for future self-hosted `iroh-relay` integration.
     /// Defaults to `RelayModeConfig::LanOnly` (no relay traffic).
     pub relay: RelayConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_send_shortcut() -> String {
+    "enter".to_string()
+}
+
+fn default_screenshot_shortcut() -> String {
+    "Ctrl+Shift+S".to_string()
 }
 
 /// UI-facing user preferences persisted in SQLite.
@@ -36,10 +55,18 @@ pub struct UserPreferences {
     pub auto_accept_from_trusted: bool,
     pub notify_enabled: bool,
     pub sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub nudge_enabled: bool,
     #[serde(default)]
     pub start_minimized: bool,
     #[serde(default)]
     pub bandwidth_limit_mbps: u32,
+    #[serde(default = "default_send_shortcut")]
+    pub send_shortcut: String,
+    #[serde(default = "default_screenshot_shortcut")]
+    pub screenshot_shortcut: String,
+    #[serde(default)]
+    pub nudge_shortcut: String,
 }
 
 impl AppConfig {
@@ -77,8 +104,12 @@ impl Default for AppConfig {
             auto_accept_from_trusted: false,
             notify_enabled: true,
             sound_enabled: true,
+            nudge_enabled: true,
             start_minimized: false,
             bandwidth_limit_mbps: 0,
+            send_shortcut: default_send_shortcut(),
+            screenshot_shortcut: default_screenshot_shortcut(),
+            nudge_shortcut: String::new(),
             relay: RelayConfig {
                 mode: RelayModeConfig::LanOnly,
                 relay_urls: Vec::new(),

@@ -9,8 +9,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish-tauri:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +64,15 @@ jobs:
           sips -z 512 512   crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_512x512.png
           sips -z 1024 1024 crates/desktop/icons/icon.png --out /tmp/pinedrop.iconset/icon_512x512@2x.png
           iconutil -c icns /tmp/pinedrop.iconset -o crates/desktop/icons/icon.icns
+          node -e "
+            const fs = require('fs');
+            const p = 'crates/desktop/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            if (!cfg.bundle.icon.includes('icons/icon.icns')) {
+              cfg.bundle.icon.push('icons/icon.icns');
+              fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n');
+            }
+          "
 
       - uses: tauri-apps/tauri-action@v0
         env:

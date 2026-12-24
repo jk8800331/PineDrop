@@ -60,6 +60,29 @@ export interface ChatMessage {
     item_count: number
     preview_url?: string
   }
+  nudge?: {
+    nudge_id: string
+  }
+}
+
+export interface StoredTransfer {
+  task_id: string
+  peer_id: string
+  direction: 'send' | 'receive'
+  file_name: string
+  item_count: number
+  bytes_done: number
+  total_bytes: number
+  status: TransferStatus
+  saved_path: string | null
+  updated_at_ms: number
+}
+
+export interface ScreenshotCaptureResult {
+  file_name: string
+  path: string
+  size: number
+  preview_data_url: string
 }
 
 export type TransferStatus =

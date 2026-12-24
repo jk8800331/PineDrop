@@ -1,26 +1,41 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lan_im_core::{
     config::AppConfig,
     engine::{CoreEngine, CoreEvent, TransferProgress},
     network::list_local_ipv4_options,
     pairing::PairingChallenge,
-    store::StoredMessage,
+    store::{StoredMessage, StoredTransfer},
     DownloadDirChangeResult, LocalIpOption, LocalProfile, PeerInfo, RelayConfig, UserPreferences,
     WebDropServer, WebDropStatus,
 };
+use serde::Serialize;
 use tauri::{
     ipc::Channel,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, State, UserAttentionType, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::RwLock;
+
+static SHAKING: AtomicBool = AtomicBool::new(false);
+
+const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+struct ScreenshotCaptureResult {
+    file_name: String,
+    path: String,
+    size: u64,
+    preview_data_url: String,
+}
 
 struct AppState {
     engine: CoreEngine,
@@ -146,12 +161,125 @@ async fn send_text(
     state: State<'_, AppState>,
     peer_id: String,
     text: String,
+    reply_to: Option<String>,
 ) -> Result<StoredMessage, String> {
     state
         .engine
-        .send_text(&peer_id, text)
+        .send_text_with_reply(&peer_id, text, reply_to)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_nudge(state: State<'_, AppState>, peer_id: String) -> Result<StoredMessage, String> {
+    state
+        .engine
+        .send_nudge(&peer_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_transfers(
+    state: State<'_, AppState>,
+    peer_id: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<StoredTransfer>, String> {
+    state
+        .engine
+        .list_transfers(peer_id.as_deref(), limit.unwrap_or(200))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trigger_window_shake(app: AppHandle) -> Result<(), String> {
+    shake_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+async fn read_image_preview(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Option<String>, String> {
+    let pb = PathBuf::from(&path);
+    let Some(mime) = image_mime_type(&pb) else {
+        return Ok(None);
+    };
+    if !state.engine.is_allowed_preview_path(&pb).await {
+        return Ok(None);
+    }
+    let meta = match tokio::fs::metadata(&pb).await {
+        Ok(m) if m.is_file() && m.len() > 0 && m.len() <= MAX_PREVIEW_BYTES => m,
+        _ => return Ok(None),
+    };
+    let _ = meta;
+    let bytes = tokio::fs::read(&pb).await.map_err(|e| e.to_string())?;
+    Ok(Some(format!(
+        "data:{mime};base64,{}",
+        encode_base64(&bytes)
+    )))
+}
+
+#[tauri::command]
+async fn capture_screenshot(
+    app: AppHandle,
+    hide_window: Option<bool>,
+) -> Result<Option<ScreenshotCaptureResult>, String> {
+    let hide = hide_window.unwrap_or(true);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let file_name = format!("screenshot-{ts}.png");
+    let cache_dir = AppConfig::data_dir().join("clipboard-outgoing");
+    tokio::fs::create_dir_all(&cache_dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let target = cache_dir.join(&file_name);
+
+    let was_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(true);
+    if hide && was_visible {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        tokio::time::sleep(Duration::from_millis(240)).await;
+    }
+
+    let target_clone = target.clone();
+    let capture_res =
+        tauri::async_runtime::spawn_blocking(move || run_native_screenshot(&target_clone))
+            .await
+            .map_err(|e| e.to_string())?;
+
+    if hide && was_visible {
+        show_main_window(&app);
+    }
+
+    let captured = capture_res?;
+    if !captured {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Ok(None);
+    }
+    let meta = tokio::fs::metadata(&target)
+        .await
+        .map_err(|e| e.to_string())?;
+    if meta.len() == 0 {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Ok(None);
+    }
+    let bytes = tokio::fs::read(&target).await.map_err(|e| e.to_string())?;
+    let preview_data_url = format!("data:image/png;base64,{}", encode_base64(&bytes));
+    Ok(Some(ScreenshotCaptureResult {
+        file_name,
+        path: target.to_string_lossy().to_string(),
+        size: meta.len(),
+        preview_data_url,
+    }))
 }
 
 #[tauri::command]
@@ -475,6 +603,193 @@ async fn subscribe_transfer_progress(
     Ok(())
 }
 
+fn image_mime_type(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        Some("bmp") => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn run_native_screenshot(target: &Path) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let escaped = target.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$target = '{escaped}'
+function Get-ClipImageHash {{
+    try {{
+        if (-not [System.Windows.Forms.Clipboard]::ContainsImage()) {{ return '' }}
+        $img = [System.Windows.Forms.Clipboard]::GetImage()
+        if ($null -eq $img) {{ return '' }}
+        $ms = New-Object System.IO.MemoryStream
+        $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bytes = $ms.ToArray()
+        $ms.Dispose()
+        $img.Dispose()
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $hash = [System.BitConverter]::ToString($sha.ComputeHash($bytes))
+        $sha.Dispose()
+        return $hash
+    }} catch {{
+        return ''
+    }}
+}}
+$beforeHash = Get-ClipImageHash
+$hadClipHost = ($null -ne (Get-Process -Name 'ScreenClippingHost' -ErrorAction SilentlyContinue))
+Start-Process 'ms-screenclip:'
+$deadline = (Get-Date).AddSeconds(60)
+$startedAt = Get-Date
+$sawOverlay = $false
+$overlayGoneAt = $null
+while ((Get-Date) -lt $deadline) {{
+    Start-Sleep -Milliseconds 180
+    $curHash = Get-ClipImageHash
+    if ($curHash -ne '' -and $curHash -ne $beforeHash) {{
+        $img = [System.Windows.Forms.Clipboard]::GetImage()
+        if ($null -ne $img) {{
+            $img.Save($target, [System.Drawing.Imaging.ImageFormat]::Png)
+            $img.Dispose()
+            exit 0
+        }}
+    }}
+    $hasClipHost = ($null -ne (Get-Process -Name 'ScreenClippingHost' -ErrorAction SilentlyContinue))
+    if ($hasClipHost -and -not $hadClipHost) {{
+        $sawOverlay = $true
+        $overlayGoneAt = $null
+    }} elseif ($sawOverlay -and -not $hasClipHost) {{
+        if ($null -eq $overlayGoneAt) {{
+            $overlayGoneAt = Get-Date
+        }} elseif (((Get-Date) - $overlayGoneAt).TotalMilliseconds -gt 900) {{
+            exit 2
+        }}
+    }} elseif (-not $sawOverlay -and ((Get-Date) - $startedAt).TotalSeconds -gt 20) {{
+        exit 2
+    }}
+}}
+exit 2
+"#
+    );
+
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("无法启动系统截图工具: {e}"))?;
+    Ok(status.success() && target.is_file())
+}
+
+#[cfg(target_os = "macos")]
+fn run_native_screenshot(target: &Path) -> Result<bool, String> {
+    let status = std::process::Command::new("screencapture")
+        .arg("-i")
+        .arg("-x")
+        .arg(target)
+        .status()
+        .map_err(|e| format!("无法启动系统截图工具: {e}"))?;
+    Ok(status.success() && target.is_file())
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn run_native_screenshot(target: &Path) -> Result<bool, String> {
+    let attempts: &[(&str, Vec<String>)] = &[
+        (
+            "gnome-screenshot",
+            vec!["-a".into(), "-f".into(), target.to_string_lossy().into()],
+        ),
+        (
+            "spectacle",
+            vec!["-rb".into(), "-o".into(), target.to_string_lossy().into()],
+        ),
+        ("scrot", vec!["-s".into(), target.to_string_lossy().into()]),
+    ];
+    for (bin, args) in attempts {
+        if let Ok(status) = std::process::Command::new(bin).args(args).status() {
+            return Ok(status.success() && target.is_file());
+        }
+    }
+    Err("未找到系统截图工具（gnome-screenshot / spectacle / scrot）".into())
+}
+
+fn shake_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.request_user_attention(Some(UserAttentionType::Critical));
+
+    if window.is_maximized().unwrap_or(false) {
+        return;
+    }
+    if SHAKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Ok(origin) = window.outer_position() else {
+        SHAKING.store(false, Ordering::SeqCst);
+        return;
+    };
+    let win = window.clone();
+    tauri::async_runtime::spawn(async move {
+        let offsets: &[(i32, i32)] = &[
+            (11, -5),
+            (-11, 5),
+            (9, -4),
+            (-9, 4),
+            (7, -3),
+            (-7, 3),
+            (5, -2),
+            (-5, 2),
+            (3, -1),
+            (-3, 1),
+            (0, 0),
+        ];
+        for (dx, dy) in offsets {
+            let _ = win.set_position(PhysicalPosition::new(origin.x + dx, origin.y + dy));
+            tokio::time::sleep(Duration::from_millis(32)).await;
+        }
+        let _ = win.set_position(origin);
+        SHAKING.store(false, Ordering::SeqCst);
+    });
+}
+
 fn format_bytes_short(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -519,7 +834,19 @@ fn spawn_event_bridge(app: AppHandle, engine: CoreEngine) {
             if matches!(event, CoreEvent::TransferProgress(_)) {
                 continue;
             }
-            if engine.notify_enabled().await {
+            if let CoreEvent::NudgeReceived { peer_name, .. } = &event {
+                if engine.nudge_enabled().await {
+                    shake_window(&app);
+                }
+                if engine.notify_enabled().await {
+                    maybe_notify(
+                        &app,
+                        "PineDrop · 窗口抖动",
+                        &format!("「{peer_name}」抖了你一下！"),
+                        true,
+                    );
+                }
+            } else if engine.notify_enabled().await {
                 match &event {
                     CoreEvent::PairRequested(ch) => {
                         let body =
@@ -527,7 +854,10 @@ fn spawn_event_bridge(app: AppHandle, engine: CoreEngine) {
                         maybe_notify(&app, "PineDrop · 配对请求", &body, true);
                     }
                     CoreEvent::MessageReceived(msg) => {
-                        if msg.incoming && !msg.text.starts_with("[[PINEDROP_FILE]]") {
+                        if msg.incoming
+                            && !msg.text.starts_with("[[PINEDROP_FILE]]")
+                            && !msg.text.starts_with("[[PINEDROP_NUDGE]]")
+                        {
                             let sender = engine.peer_nickname(&msg.peer_id).await;
                             let body = truncate_preview(&msg.text, 64);
                             maybe_notify(&app, &format!("PineDrop · {sender}"), &body, false);
@@ -668,7 +998,12 @@ pub fn run() {
             list_messages,
             search_messages,
             clear_messages,
+            list_transfers,
             send_text,
+            send_nudge,
+            trigger_window_shake,
+            read_image_preview,
+            capture_screenshot,
             broadcast_text,
             broadcast_files,
             pick_files,

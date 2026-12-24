@@ -5,6 +5,7 @@ import {
   ipcAcceptTransfer,
   ipcBroadcastText,
   ipcCancelTransfer,
+  ipcCaptureScreenshot,
   ipcChangeDownloadDir,
   ipcClearMessages,
   ipcGetAutostartEnabled,
@@ -15,6 +16,7 @@ import {
   ipcListLocalIps,
   ipcListMessages,
   ipcListPeers,
+  ipcListTransfers,
   ipcManualConnect,
   ipcOpenDownloadDir,
   ipcOpenFile,
@@ -22,6 +24,7 @@ import {
   ipcPickDownloadDir,
   ipcPickFiles,
   ipcPickFolderToSend,
+  ipcReadImagePreview,
   ipcRefreshPeers,
   ipcRejectTransfer,
   ipcRequestPair,
@@ -31,6 +34,7 @@ import {
   ipcSearchMessages,
   ipcSendClipboardImage,
   ipcSendFiles,
+  ipcSendNudge,
   ipcSendTestNotification,
   ipcSendText,
   ipcSetAutoAcceptFromTrusted,
@@ -43,6 +47,7 @@ import {
   ipcStopWebDrop,
   ipcSubscribeCoreEvents,
   ipcSubscribeTransferProgress,
+  ipcTriggerWindowShake,
   ipcUpdateNickname,
   ipcWebDropStatus,
   isTauriRuntime,
@@ -54,7 +59,14 @@ import {
   type WebDropStatus,
 } from '@/lib/ipc'
 import {
+  DEFAULT_NUDGE_SHORTCUT,
+  DEFAULT_SCREENSHOT_SHORTCUT,
+  DEFAULT_SEND_SHORTCUT,
+  type SendShortcutMode,
+} from '@/lib/shortcuts'
+import {
   playMessageSound,
+  playNudgeSound,
   playPairSound,
   playTransferCompleteSound,
   playTransferOfferSound,
@@ -65,10 +77,17 @@ import type {
   PairingChallenge,
   PeerInfo,
   RelayConfig,
+  ScreenshotCaptureResult,
+  StoredTransfer,
   TransferTask,
 } from '@/lib/types'
 
 const FILE_MSG_PREFIX = '[[PINEDROP_FILE]]'
+const NUDGE_MSG_PREFIX = '[[PINEDROP_NUDGE]]'
+
+export function isImageFileName(name: string): boolean {
+  return /\.(png|jpe?g|gif|webp|bmp)$/i.test(name)
+}
 
 function hydrateMessage(msg: ChatMessage): ChatMessage {
   if (!msg.attachment && msg.text.startsWith(FILE_MSG_PREFIX)) {
@@ -87,6 +106,21 @@ function hydrateMessage(msg: ChatMessage): ChatMessage {
           name: parsed.name,
           size: parsed.size,
           item_count: parsed.item_count || 1,
+        },
+      }
+    } catch {
+      return msg
+    }
+  }
+  if (!msg.nudge && msg.text.startsWith(NUDGE_MSG_PREFIX)) {
+    try {
+      const parsed = JSON.parse(msg.text.slice(NUDGE_MSG_PREFIX.length)) as {
+        nudge_id: string
+      }
+      return {
+        ...msg,
+        nudge: {
+          nudge_id: parsed.nudge_id,
         },
       }
     } catch {
@@ -116,8 +150,12 @@ export const useAppStore = defineStore('app', () => {
   const autoAcceptFromTrusted = ref(false)
   const notifyEnabled = ref(true)
   const soundEnabled = ref(true)
+  const nudgeEnabled = ref(true)
   const startMinimized = ref(false)
   const bandwidthLimitMbps = ref(0)
+  const sendShortcut = ref<SendShortcutMode>(DEFAULT_SEND_SHORTCUT)
+  const screenshotShortcut = ref(DEFAULT_SCREENSHOT_SHORTCUT)
+  const nudgeShortcut = ref(DEFAULT_NUDGE_SHORTCUT)
   const autostartEnabled = ref(false)
   const relayConfig = ref<RelayConfig>({
     mode: 'lan_only',
@@ -132,6 +170,17 @@ export const useAppStore = defineStore('app', () => {
   const messagesByPeer = ref<Record<string, ChatMessage[]>>({})
   const unreadByPeer = ref<Record<string, number>>({})
   const transfers = ref<TransferTask[]>([])
+  const transferRecordsByTaskId = ref<Record<string, StoredTransfer>>({})
+  const imagePreviews = ref<Record<string, string>>({})
+  const previewPending = new Set<string>()
+  const isShaking = ref(false)
+  const nudgeCooldownByPeer = ref<Record<string, number>>({})
+  const toastMessage = ref<{ type: 'info' | 'error'; text: string } | null>(null)
+  let toastTimer: number | null = null
+  const stagedScreenshot = ref<ScreenshotCaptureResult | null>(null)
+  const capturingScreenshot = ref(false)
+  const screenshotHideWindow = ref(true)
+  const replyingTo = ref<ChatMessage | null>(null)
   const webdropStatus = ref<WebDropStatus>({
     running: false,
     url: null,
@@ -223,6 +272,27 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  function showToast(text: string, type: 'info' | 'error' = 'info', durationMs = 3000) {
+    toastMessage.value = { type, text }
+    if (toastTimer !== null) {
+      window.clearTimeout(toastTimer)
+    }
+    toastTimer = window.setTimeout(() => {
+      toastMessage.value = null
+      toastTimer = null
+    }, durationMs)
+  }
+
+  function triggerShakeVisual() {
+    isShaking.value = false
+    window.requestAnimationFrame(() => {
+      isShaking.value = true
+      window.setTimeout(() => {
+        isShaking.value = false
+      }, 520)
+    })
+  }
+
   function handleCoreEvent(event: CoreEvent) {
     switch (event.type) {
       case 'peer_discovered':
@@ -246,16 +316,17 @@ export const useAppStore = defineStore('app', () => {
       case 'message_received': {
         const msg = hydrateMessage(event.payload)
         const isFileMarker = event.payload.text.startsWith(FILE_MSG_PREFIX)
+        const isNudgeMarker = event.payload.text.startsWith(NUDGE_MSG_PREFIX)
         if (!messagesByPeer.value[msg.peer_id]) {
           messagesByPeer.value[msg.peer_id] = []
         }
         if (!messagesByPeer.value[msg.peer_id].some((m) => m.msg_id === msg.msg_id)) {
           messagesByPeer.value[msg.peer_id].push(msg)
-          if (msg.incoming && msg.peer_id !== selectedPeerId.value) {
+          if (msg.incoming && msg.peer_id !== selectedPeerId.value && !isFileMarker) {
             unreadByPeer.value[msg.peer_id] = (unreadByPeer.value[msg.peer_id] ?? 0) + 1
             syncTrayUnread()
           }
-          if (msg.incoming && !isFileMarker && soundEnabled.value) {
+          if (msg.incoming && !isFileMarker && !isNudgeMarker && soundEnabled.value) {
             playMessageSound()
           }
         }
@@ -269,6 +340,18 @@ export const useAppStore = defineStore('app', () => {
       }
       case 'transfer_offered': {
         const p = event.payload
+        transferRecordsByTaskId.value[p.task_id] = {
+          task_id: p.task_id,
+          peer_id: p.peer_id,
+          direction: p.direction,
+          file_name: p.file_name,
+          item_count: p.item_count,
+          bytes_done: 0,
+          total_bytes: p.total_bytes,
+          status: 'offered',
+          saved_path: null,
+          updated_at_ms: Date.now(),
+        }
         if (!transfers.value.some((tr) => tr.task_id === p.task_id)) {
           transfers.value.unshift({
             task_id: p.task_id,
@@ -288,10 +371,38 @@ export const useAppStore = defineStore('app', () => {
         }
         break
       }
+      case 'nudge_received': {
+        const p = event.payload
+        if (nudgeEnabled.value) {
+          triggerShakeVisual()
+        }
+        if (soundEnabled.value) {
+          playNudgeSound()
+        }
+        showToast(t('nudgeToast', { name: p.peer_name }), 'info', 3500)
+        break
+      }
     }
   }
 
   function handleTransferProgress(p: TransferProgressPayload) {
+    const prevRec = transferRecordsByTaskId.value[p.task_id]
+    transferRecordsByTaskId.value[p.task_id] = {
+      task_id: p.task_id,
+      peer_id: p.peer_id,
+      direction: p.direction,
+      file_name: p.file_name,
+      item_count: prevRec?.item_count ?? 1,
+      bytes_done: p.bytes_done > 0 || p.status !== 'paused' ? p.bytes_done : (prevRec?.bytes_done ?? 0),
+      total_bytes: p.total_bytes,
+      status: p.status,
+      saved_path: p.saved_path ?? prevRec?.saved_path ?? null,
+      updated_at_ms: Date.now(),
+    }
+    if (p.saved_path && isImageFileName(p.file_name) && p.status === 'completed') {
+      void loadImagePreview(p.saved_path)
+    }
+
     const existing = transfers.value.find((tr) => tr.task_id === p.task_id)
     if (existing) {
       const justFinished = existing.status !== 'completed' && p.status === 'completed'
@@ -340,12 +451,21 @@ export const useAppStore = defineStore('app', () => {
     autoAcceptFromTrusted.value = prefs.auto_accept_from_trusted
     notifyEnabled.value = prefs.notify_enabled
     soundEnabled.value = prefs.sound_enabled
+    nudgeEnabled.value = prefs.nudge_enabled
     startMinimized.value = prefs.start_minimized
     bandwidthLimitMbps.value = prefs.bandwidth_limit_mbps
+    sendShortcut.value = prefs.send_shortcut === 'ctrl_enter' ? 'ctrl_enter' : 'enter'
+    screenshotShortcut.value = prefs.screenshot_shortcut ?? DEFAULT_SCREENSHOT_SHORTCUT
+    nudgeShortcut.value = prefs.nudge_shortcut ?? DEFAULT_NUDGE_SHORTCUT
     autostartEnabled.value = await ipcGetAutostartEnabled()
     relayConfig.value = await ipcGetRelayConfig()
     webdropStatus.value = await ipcWebDropStatus()
     peers.value = await ipcListPeers()
+
+    const savedTransfers = await ipcListTransfers(null, 300)
+    for (const rec of savedTransfers) {
+      transferRecordsByTaskId.value[rec.task_id] = rec
+    }
 
     if (!inTauri.value) {
       transfers.value = [
@@ -361,9 +481,28 @@ export const useAppStore = defineStore('app', () => {
           speed_bps: 0,
           status: 'completed',
           created_at_ms: Date.now() - 580_000,
+          saved_path: 'D:\\Downloads\\PineDrop\\design-tokens-v3.zip',
         },
       ]
     } else {
+      for (const rec of savedTransfers.slice(0, 40)) {
+        const peerName =
+          peers.value.find((p) => p.endpoint_id === rec.peer_id)?.nickname ?? t('defaultPeerName')
+        transfers.value.push({
+          task_id: rec.task_id,
+          peer_id: rec.peer_id,
+          peer_name: peerName,
+          direction: rec.direction,
+          file_name: rec.file_name,
+          item_count: rec.item_count,
+          bytes_done: rec.bytes_done,
+          total_bytes: rec.total_bytes,
+          speed_bps: 0,
+          status: rec.status,
+          created_at_ms: rec.updated_at_ms,
+          saved_path: rec.saved_path,
+        })
+      }
       await ipcSubscribeCoreEvents(handleCoreEvent)
       await ipcSubscribeTransferProgress(handleTransferProgress)
     }
@@ -392,13 +531,45 @@ export const useAppStore = defineStore('app', () => {
 
   async function selectPeer(peerId: string) {
     selectedPeerId.value = peerId
+    replyingTo.value = null
     if (unreadByPeer.value[peerId]) {
       unreadByPeer.value[peerId] = 0
       syncTrayUnread()
     }
     if (!messagesByPeer.value[peerId]) {
-      const rows = await ipcListMessages(peerId)
+      const [rows, peerTransfers] = await Promise.all([
+        ipcListMessages(peerId),
+        ipcListTransfers(peerId, 300),
+      ])
+      for (const rec of peerTransfers) {
+        transferRecordsByTaskId.value[rec.task_id] = rec
+      }
       messagesByPeer.value[peerId] = rows.map(hydrateMessage)
+    }
+    // Lazily load image previews for any image transfer records belonging to this peer.
+    for (const msg of messagesByPeer.value[peerId] ?? []) {
+      if (msg.attachment && isImageFileName(msg.attachment.name)) {
+        const rec = transferRecordsByTaskId.value[msg.attachment.task_id]
+        if (rec?.saved_path && !imagePreviews.value[rec.saved_path]) {
+          void loadImagePreview(rec.saved_path)
+        }
+      }
+    }
+  }
+
+  async function loadImagePreview(path: string): Promise<string | null> {
+    if (!path || !inTauri.value) return null
+    if (imagePreviews.value[path]) return imagePreviews.value[path]
+    if (previewPending.has(path)) return null
+    previewPending.add(path)
+    try {
+      const dataUrl = await ipcReadImagePreview(path)
+      if (dataUrl) {
+        imagePreviews.value[path] = dataUrl
+      }
+      return dataUrl
+    } finally {
+      previewPending.delete(path)
     }
   }
 
@@ -436,15 +607,118 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  async function sendText(text: string) {
+  async function sendText(text: string, replyToOverride?: string | null) {
     const peerId = selectedPeerId.value
     const cleaned = text.trim()
     if (!peerId || !cleaned) return
-    const msg = await ipcSendText(peerId, cleaned)
+    const replyTo = replyToOverride !== undefined ? replyToOverride : (replyingTo.value?.msg_id ?? null)
+    replyingTo.value = null
+    const msg = await ipcSendText(peerId, cleaned, replyTo)
     if (!messagesByPeer.value[peerId]) {
       messagesByPeer.value[peerId] = []
     }
     messagesByPeer.value[peerId].push(msg)
+  }
+
+  async function resendMessage(msg: ChatMessage) {
+    const peerId = selectedPeerId.value
+    if (!peerId || msg.incoming || !msg.text.trim()) return
+    const list = messagesByPeer.value[peerId]
+    if (list) {
+      messagesByPeer.value[peerId] = list.filter((m) => m.msg_id !== msg.msg_id)
+    }
+    await sendText(msg.text, msg.reply_to ?? null)
+  }
+
+  async function sendNudge() {
+    const peer = selectedPeer.value
+    if (!peer) return
+    const until = nudgeCooldownByPeer.value[peer.endpoint_id] ?? 0
+    if (Date.now() < until) return
+    try {
+      const msg = hydrateMessage(await ipcSendNudge(peer.endpoint_id))
+      nudgeCooldownByPeer.value[peer.endpoint_id] = Date.now() + 3_000
+      if (!messagesByPeer.value[peer.endpoint_id]) {
+        messagesByPeer.value[peer.endpoint_id] = []
+      }
+      if (!messagesByPeer.value[peer.endpoint_id].some((m) => m.msg_id === msg.msg_id)) {
+        messagesByPeer.value[peer.endpoint_id].push(msg)
+      }
+      triggerShakeVisual()
+      if (soundEnabled.value) playNudgeSound()
+    } catch (err) {
+      showToast(
+        t('nudgeFailed', { err: err instanceof Error ? err.message : String(err) }),
+        'error',
+      )
+    }
+  }
+
+  async function testWindowShake() {
+    triggerShakeVisual()
+    if (soundEnabled.value) playNudgeSound()
+    await ipcTriggerWindowShake()
+  }
+
+  async function captureScreenshot() {
+    if (!selectedPeer.value || capturingScreenshot.value) return
+    if (!inTauri.value) {
+      showToast(t('screenshotCancelled'), 'info', 2200)
+      return
+    }
+    capturingScreenshot.value = true
+    try {
+      const result = await ipcCaptureScreenshot(screenshotHideWindow.value)
+      if (!result) {
+        showToast(t('screenshotCancelled'), 'info', 2000)
+        return
+      }
+      stagedScreenshot.value = result
+      imagePreviews.value[result.path] = result.preview_data_url
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      capturingScreenshot.value = false
+    }
+  }
+
+  async function sendStagedScreenshot() {
+    const shot = stagedScreenshot.value
+    const peer = selectedPeer.value
+    if (!shot || !peer) return
+    stagedScreenshot.value = null
+    const initial = await ipcSendFiles(peer.endpoint_id, [shot.path])
+    handleTransferProgress(initial)
+    transferDrawerOpen.value = true
+    if (!messagesByPeer.value[peer.endpoint_id]) {
+      messagesByPeer.value[peer.endpoint_id] = []
+    }
+    const existing = messagesByPeer.value[peer.endpoint_id].find(
+      (m) => m.attachment?.task_id === initial.task_id,
+    )
+    if (existing?.attachment) {
+      existing.attachment.preview_url = shot.preview_data_url
+    } else {
+      messagesByPeer.value[peer.endpoint_id].push({
+        msg_id: `file-${initial.task_id}`,
+        peer_id: peer.endpoint_id,
+        incoming: false,
+        text: shot.file_name,
+        ts_ms: Date.now(),
+        status: 'delivered',
+        attachment: {
+          task_id: initial.task_id,
+          name: shot.file_name,
+          size: shot.size,
+          item_count: 1,
+          preview_url: shot.preview_data_url,
+        },
+      })
+    }
+  }
+
+  function discardStagedScreenshot() {
+    stagedScreenshot.value = null
   }
 
   async function searchActiveMessages(query: string): Promise<ChatMessage[]> {
@@ -458,6 +732,11 @@ export const useAppStore = defineStore('app', () => {
     if (!pid) return
     await ipcClearMessages(pid)
     messagesByPeer.value[pid] = []
+    for (const [tid, rec] of Object.entries(transferRecordsByTaskId.value)) {
+      if (rec.peer_id === pid) {
+        delete transferRecordsByTaskId.value[tid]
+      }
+    }
   }
 
   async function broadcastText(peerIds: string[], text: string): Promise<number> {
@@ -645,10 +924,19 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  function updateTransferRecordStatus(taskId: string, status: TransferTask['status']) {
+    const rec = transferRecordsByTaskId.value[taskId]
+    if (rec) {
+      rec.status = status
+      rec.updated_at_ms = Date.now()
+    }
+  }
+
   async function acceptTransfer(taskId: string) {
     await ipcAcceptTransfer(taskId)
     const tr = transfers.value.find((item) => item.task_id === taskId)
     if (tr) tr.status = 'transferring'
+    updateTransferRecordStatus(taskId, 'transferring')
   }
 
   async function rejectTransfer(taskId: string) {
@@ -658,6 +946,7 @@ export const useAppStore = defineStore('app', () => {
       tr.status = 'rejected'
       tr.speed_bps = 0
     }
+    updateTransferRecordStatus(taskId, 'rejected')
   }
 
   async function pauseTransfer(taskId: string) {
@@ -667,6 +956,7 @@ export const useAppStore = defineStore('app', () => {
       tr.status = 'paused'
       tr.speed_bps = 0
     }
+    updateTransferRecordStatus(taskId, 'paused')
   }
 
   async function resumeTransfer(taskId: string) {
@@ -675,6 +965,7 @@ export const useAppStore = defineStore('app', () => {
     if (tr && tr.status === 'paused') {
       tr.status = 'transferring'
     }
+    updateTransferRecordStatus(taskId, 'transferring')
   }
 
   async function cancelTransfer(taskId: string) {
@@ -690,6 +981,7 @@ export const useAppStore = defineStore('app', () => {
       tr.status = 'cancelled'
       tr.speed_bps = 0
     }
+    updateTransferRecordStatus(taskId, 'cancelled')
   }
 
   async function openFile(path: string) {
@@ -722,8 +1014,12 @@ export const useAppStore = defineStore('app', () => {
     autoAcceptFromTrusted.value = prefs.auto_accept_from_trusted
     notifyEnabled.value = prefs.notify_enabled
     soundEnabled.value = prefs.sound_enabled
+    nudgeEnabled.value = prefs.nudge_enabled
     startMinimized.value = prefs.start_minimized
     bandwidthLimitMbps.value = prefs.bandwidth_limit_mbps
+    sendShortcut.value = prefs.send_shortcut === 'ctrl_enter' ? 'ctrl_enter' : 'enter'
+    screenshotShortcut.value = prefs.screenshot_shortcut
+    nudgeShortcut.value = prefs.nudge_shortcut
     await ipcSetPreferences(prefs)
   }
 
@@ -768,8 +1064,12 @@ export const useAppStore = defineStore('app', () => {
     autoAcceptFromTrusted,
     notifyEnabled,
     soundEnabled,
+    nudgeEnabled,
     startMinimized,
     bandwidthLimitMbps,
+    sendShortcut,
+    screenshotShortcut,
+    nudgeShortcut,
     autostartEnabled,
     relayConfig,
     peers,
@@ -783,6 +1083,15 @@ export const useAppStore = defineStore('app', () => {
     unreadByPeer,
     totalUnread,
     transfers,
+    transferRecordsByTaskId,
+    imagePreviews,
+    isShaking,
+    nudgeCooldownByPeer,
+    toastMessage,
+    stagedScreenshot,
+    capturingScreenshot,
+    screenshotHideWindow,
+    replyingTo,
     activeTransferCount,
     webdropStatus,
     localIps,
@@ -803,6 +1112,14 @@ export const useAppStore = defineStore('app', () => {
     confirmPair,
     unpairPeer,
     sendText,
+    resendMessage,
+    sendNudge,
+    testWindowShake,
+    captureScreenshot,
+    sendStagedScreenshot,
+    discardStagedScreenshot,
+    loadImagePreview,
+    showToast,
     searchActiveMessages,
     clearActiveMessages,
     broadcastText,

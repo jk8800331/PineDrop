@@ -21,7 +21,7 @@ use crate::network::{
     send_beacon, send_beacon_to, write_ctrl_frame, write_file_header, IrohNode,
 };
 use crate::pairing::PairingChallenge;
-use crate::store::{LocalStore, StoredMessage};
+use crate::store::{LocalStore, StoredMessage, StoredTransfer};
 use crate::transfer::{
     collect_transfer_paths, hash_file_blake3, migrate_download_dir, part_file_path,
     resolve_safe_target, DownloadDirChangeResult,
@@ -29,6 +29,7 @@ use crate::transfer::{
 
 const PEER_OFFLINE_TIMEOUT_MS: i64 = 12_000;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
+const NUDGE_COOLDOWN_MS: i64 = 3_000;
 
 /// Throttled (~100 ms) progress snapshot pushed to the UI via Tauri Channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +89,12 @@ pub enum CoreEvent {
         direction: String,
     },
     TransferProgress(TransferProgress),
+    NudgeReceived {
+        nudge_id: String,
+        peer_id: String,
+        peer_name: String,
+        ts_ms: i64,
+    },
 }
 
 /// Central headless engine coordinating discovery, pairing, chat, transfers, and SQLite.
@@ -98,6 +105,7 @@ pub struct CoreEngine {
     peers: Arc<RwLock<HashMap<String, PeerInfo>>>,
     peer_addrs: Arc<RwLock<HashMap<String, SocketAddr>>>,
     transfers: Arc<RwLock<HashMap<String, TransferEntry>>>,
+    last_nudge_sent: Arc<RwLock<HashMap<String, i64>>>,
     store: LocalStore,
     node: IrohNode,
     discovery_sock: Arc<RwLock<Option<Arc<tokio::net::UdpSocket>>>>,
@@ -141,6 +149,9 @@ impl CoreEngine {
         if let Ok(Some(saved_sound)) = store.get_setting("sound_enabled").await {
             config.sound_enabled = saved_sound != "false";
         }
+        if let Ok(Some(saved_nudge)) = store.get_setting("nudge_enabled").await {
+            config.nudge_enabled = saved_nudge != "false";
+        }
         if let Ok(Some(saved_min)) = store.get_setting("start_minimized").await {
             config.start_minimized = saved_min == "true";
         }
@@ -148,6 +159,17 @@ impl CoreEngine {
             if let Ok(v) = saved_bw.parse::<u32>() {
                 config.bandwidth_limit_mbps = v;
             }
+        }
+        if let Ok(Some(saved_send_sc)) = store.get_setting("send_shortcut").await {
+            if saved_send_sc == "ctrl_enter" || saved_send_sc == "enter" {
+                config.send_shortcut = saved_send_sc;
+            }
+        }
+        if let Ok(Some(saved_shot_sc)) = store.get_setting("screenshot_shortcut").await {
+            config.screenshot_shortcut = saved_shot_sc;
+        }
+        if let Ok(Some(saved_nudge_sc)) = store.get_setting("nudge_shortcut").await {
+            config.nudge_shortcut = saved_nudge_sc;
         }
         if let Ok(Some(saved_relay)) = store.get_setting("relay_config").await {
             if let Ok(parsed) = serde_json::from_str::<lan_im_proto::RelayConfig>(&saved_relay) {
@@ -178,6 +200,7 @@ impl CoreEngine {
             peers: Arc::new(RwLock::new(peer_map)),
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             transfers: Arc::new(RwLock::new(HashMap::new())),
+            last_nudge_sent: Arc::new(RwLock::new(HashMap::new())),
             store,
             node,
             discovery_sock: Arc::new(RwLock::new(None)),
@@ -262,7 +285,48 @@ impl CoreEngine {
     }
 
     pub async fn clear_messages(&self, peer_id: &str) -> Result<u64> {
+        let _ = self.store.clear_transfers(peer_id).await;
         self.store.clear_messages(peer_id).await
+    }
+
+    pub async fn list_transfers(
+        &self,
+        peer_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<StoredTransfer>> {
+        self.store.list_transfers(peer_id, limit).await
+    }
+
+    /// Check whether a local path is safe to read as an inline image preview thumbnail.
+    /// Permits files inside `download_dir`, `clipboard-outgoing`, or known transfer records.
+    pub async fn is_allowed_preview_path(&self, path: &std::path::Path) -> bool {
+        let canonical = match tokio::fs::canonicalize(path).await {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let download_dir = self.profile.read().await.download_dir.clone();
+        if let Ok(dl_canon) = tokio::fs::canonicalize(&download_dir).await {
+            if canonical.starts_with(&dl_canon) {
+                return true;
+            }
+        }
+        let clip_dir = AppConfig::data_dir().join("clipboard-outgoing");
+        if let Ok(clip_canon) = tokio::fs::canonicalize(&clip_dir).await {
+            if canonical.starts_with(&clip_canon) {
+                return true;
+            }
+        }
+        let raw_str = path.to_string_lossy().to_string();
+        let canon_str = canonical.to_string_lossy().to_string();
+        self.store
+            .is_known_transfer_path(&raw_str)
+            .await
+            .unwrap_or(false)
+            || self
+                .store
+                .is_known_transfer_path(&canon_str)
+                .await
+                .unwrap_or(false)
     }
 
     pub async fn get_relay_config(&self) -> lan_im_proto::RelayConfig {
@@ -656,6 +720,21 @@ impl CoreEngine {
                     reply_to: None,
                 };
                 let _ = self.store.save_message(&file_msg).await;
+                let _ = self
+                    .store
+                    .upsert_transfer(&StoredTransfer {
+                        task_id: task_id.clone(),
+                        peer_id: remote_id.to_string(),
+                        direction: "receive".to_string(),
+                        file_name: file_name.clone(),
+                        item_count: items.len(),
+                        bytes_done: 0,
+                        total_bytes,
+                        status: TransferStatus::Offered,
+                        saved_path: None,
+                        updated_at_ms: now_ms,
+                    })
+                    .await;
                 let _ = self.events.send(CoreEvent::MessageReceived(file_msg));
 
                 let _ = self.events.send(CoreEvent::TransferOffered {
@@ -693,10 +772,22 @@ impl CoreEngine {
                 task_id,
                 resume_offsets,
             } => {
+                let _ = self
+                    .store
+                    .update_transfer_state(
+                        &task_id,
+                        TransferStatus::Transferring,
+                        None,
+                        None,
+                        now_epoch_ms(),
+                    )
+                    .await;
                 let eng = self.clone();
                 tokio::spawn(async move {
                     if let Err(err) = eng.stream_outgoing_transfer(&task_id, resume_offsets).await {
                         tracing::error!(?err, %task_id, "outgoing file transfer failed");
+                        eng.emit_terminal_progress(&task_id, TransferStatus::Failed)
+                            .await;
                     }
                 });
                 Ok(None)
@@ -712,6 +803,27 @@ impl CoreEngine {
                 }
                 self.emit_terminal_progress(&task_id, TransferStatus::Cancelled)
                     .await;
+                Ok(None)
+            }
+            ControlFrame::Nudge { nudge_id, ts_ms } => {
+                let peer_name = self.peer_nickname(remote_id).await;
+                let msg = StoredMessage {
+                    msg_id: format!("nudge-{nudge_id}"),
+                    peer_id: remote_id.to_string(),
+                    incoming: true,
+                    text: encode_nudge_message(&nudge_id),
+                    ts_ms,
+                    status: AckStatus::Delivered,
+                    reply_to: None,
+                };
+                let _ = self.store.save_message(&msg).await;
+                let _ = self.events.send(CoreEvent::MessageReceived(msg));
+                let _ = self.events.send(CoreEvent::NudgeReceived {
+                    nudge_id,
+                    peer_id: remote_id.to_string(),
+                    peer_name,
+                    ts_ms,
+                });
                 Ok(None)
             }
             ControlFrame::Hello { .. } => Ok(None),
@@ -866,6 +978,20 @@ impl CoreEngine {
             conn.close(0u32.into(), b"done");
         }
 
+        let first_saved = entry
+            .local_paths
+            .first()
+            .map(|p| p.to_string_lossy().to_string());
+        let _ = self
+            .store
+            .update_transfer_state(
+                task_id,
+                TransferStatus::Completed,
+                Some(entry.total_bytes),
+                first_saved.as_deref(),
+                now_epoch_ms(),
+            )
+            .await;
         let _ = self
             .events
             .send(CoreEvent::TransferProgress(TransferProgress {
@@ -877,10 +1003,7 @@ impl CoreEngine {
                 total_bytes: entry.total_bytes,
                 speed_bps: 0,
                 status: TransferStatus::Completed,
-                saved_path: entry
-                    .local_paths
-                    .first()
-                    .map(|p| p.to_string_lossy().to_string()),
+                saved_path: first_saved,
             }));
         Ok(())
     }
@@ -969,6 +1092,16 @@ impl CoreEngine {
             let actual = hash_file_blake3(&part_path).await?;
             if actual != expected {
                 let _ = self
+                    .store
+                    .update_transfer_state(
+                        &header.task_id,
+                        TransferStatus::Failed,
+                        Some(header.offset + received),
+                        None,
+                        now_epoch_ms(),
+                    )
+                    .await;
+                let _ = self
                     .events
                     .send(CoreEvent::TransferProgress(TransferProgress {
                         task_id: header.task_id,
@@ -997,7 +1130,22 @@ impl CoreEngine {
         }
 
         if header.file_index as usize + 1 == entry.items.len() {
+            let saved_str = entry
+                .local_paths
+                .first()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| target.to_string_lossy().to_string());
             self.transfers.write().await.remove(&header.task_id);
+            let _ = self
+                .store
+                .update_transfer_state(
+                    &header.task_id,
+                    TransferStatus::Completed,
+                    Some(entry.total_bytes),
+                    Some(&saved_str),
+                    now_epoch_ms(),
+                )
+                .await;
             let _ = self
                 .events
                 .send(CoreEvent::TransferProgress(TransferProgress {
@@ -1009,13 +1157,17 @@ impl CoreEngine {
                     total_bytes: entry.total_bytes,
                     speed_bps: 0,
                     status: TransferStatus::Completed,
-                    saved_path: Some(target.to_string_lossy().to_string()),
+                    saved_path: Some(saved_str),
                 }));
         }
         Ok(())
     }
 
     async fn emit_terminal_progress(&self, task_id: &str, status: TransferStatus) {
+        let _ = self
+            .store
+            .update_transfer_state(task_id, status, None, None, now_epoch_ms())
+            .await;
         if let Some(entry) = self.transfers.write().await.remove(task_id) {
             let _ = self
                 .events
@@ -1067,19 +1219,32 @@ impl CoreEngine {
             auto_accept_from_trusted: cfg.auto_accept_from_trusted,
             notify_enabled: cfg.notify_enabled,
             sound_enabled: cfg.sound_enabled,
+            nudge_enabled: cfg.nudge_enabled,
             start_minimized: cfg.start_minimized,
             bandwidth_limit_mbps: cfg.bandwidth_limit_mbps,
+            send_shortcut: cfg.send_shortcut.clone(),
+            screenshot_shortcut: cfg.screenshot_shortcut.clone(),
+            nudge_shortcut: cfg.nudge_shortcut.clone(),
         }
     }
 
-    pub async fn set_preferences(&self, prefs: UserPreferences) -> Result<UserPreferences> {
+    pub async fn set_preferences(&self, mut prefs: UserPreferences) -> Result<UserPreferences> {
+        if prefs.send_shortcut != "ctrl_enter" {
+            prefs.send_shortcut = "enter".to_string();
+        }
+        prefs.screenshot_shortcut = prefs.screenshot_shortcut.trim().to_string();
+        prefs.nudge_shortcut = prefs.nudge_shortcut.trim().to_string();
         {
             let mut cfg = self.config.write().await;
             cfg.auto_accept_from_trusted = prefs.auto_accept_from_trusted;
             cfg.notify_enabled = prefs.notify_enabled;
             cfg.sound_enabled = prefs.sound_enabled;
+            cfg.nudge_enabled = prefs.nudge_enabled;
             cfg.start_minimized = prefs.start_minimized;
             cfg.bandwidth_limit_mbps = prefs.bandwidth_limit_mbps;
+            cfg.send_shortcut = prefs.send_shortcut.clone();
+            cfg.screenshot_shortcut = prefs.screenshot_shortcut.clone();
+            cfg.nudge_shortcut = prefs.nudge_shortcut.clone();
         }
         self.store
             .set_setting(
@@ -1109,6 +1274,12 @@ impl CoreEngine {
             .await?;
         self.store
             .set_setting(
+                "nudge_enabled",
+                if prefs.nudge_enabled { "true" } else { "false" },
+            )
+            .await?;
+        self.store
+            .set_setting(
                 "start_minimized",
                 if prefs.start_minimized {
                     "true"
@@ -1123,12 +1294,25 @@ impl CoreEngine {
                 &prefs.bandwidth_limit_mbps.to_string(),
             )
             .await?;
+        self.store
+            .set_setting("send_shortcut", &prefs.send_shortcut)
+            .await?;
+        self.store
+            .set_setting("screenshot_shortcut", &prefs.screenshot_shortcut)
+            .await?;
+        self.store
+            .set_setting("nudge_shortcut", &prefs.nudge_shortcut)
+            .await?;
         Ok(prefs)
     }
 
     pub async fn pause_transfer(&self, task_id: &str) -> Result<()> {
         if let Some(entry) = self.transfers.write().await.get_mut(task_id) {
             entry.paused = true;
+            let _ = self
+                .store
+                .update_transfer_state(task_id, TransferStatus::Paused, None, None, now_epoch_ms())
+                .await;
             let _ = self
                 .events
                 .send(CoreEvent::TransferProgress(TransferProgress {
@@ -1149,6 +1333,16 @@ impl CoreEngine {
     pub async fn resume_transfer(&self, task_id: &str) -> Result<()> {
         if let Some(entry) = self.transfers.write().await.get_mut(task_id) {
             entry.paused = false;
+            let _ = self
+                .store
+                .update_transfer_state(
+                    task_id,
+                    TransferStatus::Transferring,
+                    None,
+                    None,
+                    now_epoch_ms(),
+                )
+                .await;
         }
         Ok(())
     }
@@ -1181,6 +1375,10 @@ impl CoreEngine {
 
     pub async fn notify_enabled(&self) -> bool {
         self.config.read().await.notify_enabled
+    }
+
+    pub async fn nudge_enabled(&self) -> bool {
+        self.config.read().await.nudge_enabled
     }
 
     pub async fn peer_nickname(&self, peer_id: &str) -> String {
@@ -1373,6 +1571,15 @@ impl CoreEngine {
     }
 
     pub async fn send_text(&self, peer_id: &str, text: String) -> Result<StoredMessage> {
+        self.send_text_with_reply(peer_id, text, None).await
+    }
+
+    pub async fn send_text_with_reply(
+        &self,
+        peer_id: &str,
+        text: String,
+        reply_to: Option<String>,
+    ) -> Result<StoredMessage> {
         let msg_id = Uuid::new_v4().to_string();
         let ts_ms = now_epoch_ms();
         let mut msg = StoredMessage {
@@ -1382,7 +1589,7 @@ impl CoreEngine {
             text: text.clone(),
             ts_ms,
             status: AckStatus::Sending,
-            reply_to: None,
+            reply_to: reply_to.clone(),
         };
         self.store.save_message(&msg).await?;
 
@@ -1393,7 +1600,7 @@ impl CoreEngine {
                     msg_id: msg_id.clone(),
                     ts_ms,
                     text,
-                    reply_to: None,
+                    reply_to,
                 },
             )
             .await;
@@ -1409,6 +1616,45 @@ impl CoreEngine {
         self.store
             .update_message_status(&msg_id, msg.status)
             .await?;
+        Ok(msg)
+    }
+
+    /// Send a classic window-shake nudge to a peer, respecting a per-peer cooldown.
+    pub async fn send_nudge(&self, peer_id: &str) -> Result<StoredMessage> {
+        let now_ms = now_epoch_ms();
+        {
+            let map = self.last_nudge_sent.read().await;
+            if let Some(last) = map.get(peer_id) {
+                if now_ms - *last < NUDGE_COOLDOWN_MS {
+                    let wait_sec = ((NUDGE_COOLDOWN_MS - (now_ms - *last)) as f64 / 1000.0).ceil();
+                    anyhow::bail!("发送太频繁，请 {wait_sec:.0} 秒后再抖动对方");
+                }
+            }
+        }
+        let nudge_id = Uuid::new_v4().to_string();
+        self.send_ctrl_frame(
+            peer_id,
+            &ControlFrame::Nudge {
+                nudge_id: nudge_id.clone(),
+                ts_ms: now_ms,
+            },
+        )
+        .await?;
+        self.last_nudge_sent
+            .write()
+            .await
+            .insert(peer_id.to_string(), now_ms);
+
+        let msg = StoredMessage {
+            msg_id: format!("nudge-{nudge_id}"),
+            peer_id: peer_id.to_string(),
+            incoming: false,
+            text: encode_nudge_message(&nudge_id),
+            ts_ms: now_ms,
+            status: AckStatus::Delivered,
+            reply_to: None,
+        };
+        let _ = self.store.save_message(&msg).await;
         Ok(msg)
     }
 
@@ -1448,16 +1694,32 @@ impl CoreEngine {
             .events
             .send(CoreEvent::TransferProgress(initial_progress.clone()));
 
+        let now_ms = now_epoch_ms();
         let outgoing_file_msg = StoredMessage {
             msg_id: format!("file-{task_id}"),
             peer_id: peer_id.to_string(),
             incoming: false,
             text: encode_file_message(&task_id, &file_name, total_bytes, preliminary_items.len()),
-            ts_ms: now_epoch_ms(),
+            ts_ms: now_ms,
             status: AckStatus::Delivered,
             reply_to: None,
         };
         let _ = self.store.save_message(&outgoing_file_msg).await;
+        let _ = self
+            .store
+            .upsert_transfer(&StoredTransfer {
+                task_id: task_id.clone(),
+                peer_id: peer_id.to_string(),
+                direction: "send".to_string(),
+                file_name: file_name.clone(),
+                item_count: preliminary_items.len(),
+                bytes_done: 0,
+                total_bytes,
+                status: TransferStatus::Pending,
+                saved_path: first_path.clone(),
+                updated_at_ms: now_ms,
+            })
+            .await;
         let _ = self
             .events
             .send(CoreEvent::MessageReceived(outgoing_file_msg));
@@ -1488,16 +1750,54 @@ impl CoreEngine {
             },
         );
 
-        self.send_ctrl_frame(
-            peer_id,
-            &ControlFrame::FileOffer {
-                task_id: task_id.clone(),
-                items,
-                total_bytes,
-                ts_ms: now_epoch_ms(),
-            },
-        )
-        .await?;
+        if let Err(err) = self
+            .send_ctrl_frame(
+                peer_id,
+                &ControlFrame::FileOffer {
+                    task_id: task_id.clone(),
+                    items,
+                    total_bytes,
+                    ts_ms: now_epoch_ms(),
+                },
+            )
+            .await
+        {
+            let _ = self
+                .store
+                .update_transfer_state(
+                    &task_id,
+                    TransferStatus::Failed,
+                    Some(0),
+                    first_path.as_deref(),
+                    now_epoch_ms(),
+                )
+                .await;
+            let _ = self
+                .events
+                .send(CoreEvent::TransferProgress(TransferProgress {
+                    task_id,
+                    peer_id: peer_id.to_string(),
+                    file_name,
+                    direction: "send".to_string(),
+                    bytes_done: 0,
+                    total_bytes,
+                    speed_bps: 0,
+                    status: TransferStatus::Failed,
+                    saved_path: first_path,
+                }));
+            return Err(err);
+        }
+
+        let _ = self
+            .store
+            .update_transfer_state(
+                &task_id,
+                TransferStatus::Offered,
+                Some(0),
+                first_path.as_deref(),
+                now_epoch_ms(),
+            )
+            .await;
 
         let offered = TransferProgress {
             task_id,
@@ -1568,6 +1868,19 @@ impl CoreEngine {
             )
         };
 
+        if !all_instant {
+            let _ = self
+                .store
+                .update_transfer_state(
+                    task_id,
+                    TransferStatus::Transferring,
+                    None,
+                    first_target.as_deref(),
+                    now_epoch_ms(),
+                )
+                .await;
+        }
+
         self.send_ctrl_frame(
             &peer_id,
             &ControlFrame::FileAccept {
@@ -1579,6 +1892,16 @@ impl CoreEngine {
 
         if all_instant {
             self.transfers.write().await.remove(task_id);
+            let _ = self
+                .store
+                .update_transfer_state(
+                    task_id,
+                    TransferStatus::Completed,
+                    Some(total_bytes),
+                    first_target.as_deref(),
+                    now_epoch_ms(),
+                )
+                .await;
             let _ = self
                 .events
                 .send(CoreEvent::TransferProgress(TransferProgress {
@@ -1653,6 +1976,13 @@ fn encode_file_message(task_id: &str, name: &str, size: u64, item_count: usize) 
         "item_count": item_count,
     });
     format!("[[PINEDROP_FILE]]{payload}")
+}
+
+fn encode_nudge_message(nudge_id: &str) -> String {
+    let payload = serde_json::json!({
+        "nudge_id": nudge_id,
+    });
+    format!("[[PINEDROP_NUDGE]]{payload}")
 }
 
 fn transfer_label(items: &[FileOfferItem]) -> String {

@@ -6,9 +6,17 @@ import type {
   LocalProfile,
   PairingChallenge,
   PeerInfo,
+  ScreenshotCaptureResult,
+  StoredTransfer,
   TransferStatus,
   TrustState,
 } from './types'
+import {
+  DEFAULT_NUDGE_SHORTCUT,
+  DEFAULT_SCREENSHOT_SHORTCUT,
+  DEFAULT_SEND_SHORTCUT,
+  type SendShortcutMode,
+} from './shortcuts'
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -59,6 +67,15 @@ export type CoreEvent =
         item_count: number
         total_bytes: number
         direction: 'send' | 'receive'
+      }
+    }
+  | {
+      type: 'nudge_received'
+      payload: {
+        nudge_id: string
+        peer_id: string
+        peer_name: string
+        ts_ms: number
       }
     }
 
@@ -185,7 +202,7 @@ export async function ipcListMessages(peerId: string): Promise<ChatMessage[]> {
         msg_id: 'm2',
         peer_id: peerId,
         incoming: true,
-        text: '已发起文件传输：design-tokens-v3.zip',
+        text: 'design-tokens-v3.zip',
         ts_ms: now - 580_000,
         status: 'read',
         attachment: {
@@ -202,6 +219,16 @@ export async function ipcListMessages(peerId: string): Promise<ChatMessage[]> {
         text: '收到，速度跑满千兆了，比网盘快太多',
         ts_ms: now - 520_000,
         status: 'read',
+        reply_to: 'm1',
+      },
+      {
+        msg_id: 'nudge-demo-1',
+        peer_id: peerId,
+        incoming: true,
+        text: '[[PINEDROP_NUDGE]]{"nudge_id":"demo-1"}',
+        ts_ms: now - 300_000,
+        status: 'delivered',
+        nudge: { nudge_id: 'demo-1' },
       },
     ]
   }
@@ -217,9 +244,13 @@ export async function ipcListMessages(peerId: string): Promise<ChatMessage[]> {
   ]
 }
 
-export async function ipcSendText(peerId: string, text: string): Promise<ChatMessage> {
+export async function ipcSendText(
+  peerId: string,
+  text: string,
+  replyTo?: string | null,
+): Promise<ChatMessage> {
   if (isTauriRuntime()) {
-    return invoke<ChatMessage>('send_text', { peerId, text })
+    return invoke<ChatMessage>('send_text', { peerId, text, replyTo: replyTo ?? null })
   }
   return {
     msg_id: `msg-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
@@ -228,7 +259,72 @@ export async function ipcSendText(peerId: string, text: string): Promise<ChatMes
     text,
     ts_ms: Date.now(),
     status: 'delivered',
+    reply_to: replyTo ?? null,
   }
+}
+
+export async function ipcSendNudge(peerId: string): Promise<ChatMessage> {
+  if (isTauriRuntime()) {
+    return invoke<ChatMessage>('send_nudge', { peerId })
+  }
+  const nudgeId = `demo-${Date.now()}`
+  return {
+    msg_id: `nudge-${nudgeId}`,
+    peer_id: peerId,
+    incoming: false,
+    text: `[[PINEDROP_NUDGE]]{"nudge_id":"${nudgeId}"}`,
+    ts_ms: Date.now(),
+    status: 'delivered',
+    nudge: { nudge_id: nudgeId },
+  }
+}
+
+export async function ipcListTransfers(
+  peerId?: string | null,
+  limit = 200,
+): Promise<StoredTransfer[]> {
+  if (isTauriRuntime()) {
+    return invoke<StoredTransfer[]>('list_transfers', {
+      peerId: peerId ?? null,
+      limit,
+    })
+  }
+  return [
+    {
+      task_id: 'task-demo-1',
+      peer_id: 'peer-mac-studio',
+      direction: 'receive',
+      file_name: 'design-tokens-v3.zip',
+      item_count: 1,
+      bytes_done: 48 * 1024 * 1024,
+      total_bytes: 48 * 1024 * 1024,
+      status: 'completed',
+      saved_path: 'D:\\Downloads\\PineDrop\\design-tokens-v3.zip',
+      updated_at_ms: Date.now() - 580_000,
+    },
+  ]
+}
+
+export async function ipcTriggerWindowShake(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('trigger_window_shake')
+  }
+}
+
+export async function ipcReadImagePreview(path: string): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('read_image_preview', { path })
+  }
+  return null
+}
+
+export async function ipcCaptureScreenshot(
+  hideWindow = true,
+): Promise<ScreenshotCaptureResult | null> {
+  if (isTauriRuntime()) {
+    return invoke<ScreenshotCaptureResult | null>('capture_screenshot', { hideWindow })
+  }
+  return null
 }
 
 export async function ipcPickFiles(): Promise<string[]> {
@@ -318,21 +414,42 @@ export interface UserPreferences {
   auto_accept_from_trusted: boolean
   notify_enabled: boolean
   sound_enabled: boolean
+  nudge_enabled: boolean
   start_minimized: boolean
   bandwidth_limit_mbps: number
+  send_shortcut: SendShortcutMode
+  screenshot_shortcut: string
+  nudge_shortcut: string
 }
+
+const PREFS_STORAGE_KEY = 'pinedrop-preview-prefs'
 
 export async function ipcGetPreferences(): Promise<UserPreferences> {
   if (isTauriRuntime()) {
     return invoke<UserPreferences>('get_preferences')
   }
-  return {
+  const defaults: UserPreferences = {
     auto_accept_from_trusted: false,
     notify_enabled: true,
     sound_enabled: true,
+    nudge_enabled: true,
     start_minimized: false,
     bandwidth_limit_mbps: 0,
+    send_shortcut: DEFAULT_SEND_SHORTCUT,
+    screenshot_shortcut: DEFAULT_SCREENSHOT_SHORTCUT,
+    nudge_shortcut: DEFAULT_NUDGE_SHORTCUT,
   }
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(PREFS_STORAGE_KEY)
+      if (raw) {
+        return { ...defaults, ...(JSON.parse(raw) as Partial<UserPreferences>) }
+      }
+    } catch {
+      // ignore invalid cached prefs
+    }
+  }
+  return defaults
 }
 
 export async function ipcListLocalIps(): Promise<LocalIpOption[]> {
@@ -520,6 +637,13 @@ export async function ipcStopWebDrop(): Promise<WebDropStatus> {
 export async function ipcSetPreferences(prefs: UserPreferences): Promise<UserPreferences> {
   if (isTauriRuntime()) {
     return invoke<UserPreferences>('set_preferences', { prefs })
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
+    } catch {
+      // ignore storage quota errors
+    }
   }
   return prefs
 }
