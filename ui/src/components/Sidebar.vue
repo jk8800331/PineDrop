@@ -6,6 +6,7 @@ import {
   Moon,
   QrCode,
   Radio,
+  RefreshCw,
   Search,
   Settings,
   ShieldCheck,
@@ -89,8 +90,19 @@ function osLabel(os: PeerInfo['os']) {
     <!-- Device Lists -->
     <div class="flex-1 overflow-y-auto px-2 pb-3">
       <!-- Trusted / Paired -->
-      <div class="px-2 pt-2 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground">
-        {{ t('pairedDevices') }} · {{ store.trustedPeers.length }}
+      <div class="flex items-center justify-between px-2 pt-2 pb-1">
+        <span class="text-[11px] font-medium tracking-wide text-muted-foreground">
+          {{ t('pairedDevices') }} · {{ store.trustedPeers.length }}
+        </span>
+        <button
+          type="button"
+          class="flex h-5 w-5 items-center justify-center rounded text-muted transition-colors hover:bg-surface-muted hover:text-foreground cursor-pointer disabled:opacity-50"
+          :title="t('refreshPeers')"
+          :disabled="store.refreshingPeers"
+          @click="store.refreshPeers"
+        >
+          <RefreshCw :class="cn('h-3 w-3', store.refreshingPeers && 'animate-spin text-accent')" />
+        </button>
       </div>
       <button
         v-for="peer in store.trustedPeers"

@@ -127,6 +127,13 @@ export async function ipcListPeers(): Promise<PeerInfo[]> {
   ]
 }
 
+export async function ipcRefreshPeers(): Promise<PeerInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<PeerInfo[]>('refresh_peers')
+  }
+  return ipcListPeers()
+}
+
 export async function ipcRequestPair(peer: PeerInfo): Promise<PairingChallenge> {
   if (isTauriRuntime()) {
     return invoke<PairingChallenge>('request_pair', { peerId: peer.endpoint_id })

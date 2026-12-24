@@ -47,6 +47,15 @@ async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, String>
 }
 
 #[tauri::command]
+async fn refresh_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, String> {
+    state
+        .engine
+        .refresh_discovery()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_direct_connect_uri(state: State<'_, AppState>) -> Result<String, String> {
     Ok(state.engine.direct_connect_uri().await)
 }
@@ -627,6 +636,7 @@ pub fn run() {
             get_profile,
             update_nickname,
             list_peers,
+            refresh_peers,
             get_direct_connect_uri,
             manual_connect,
             request_pair,

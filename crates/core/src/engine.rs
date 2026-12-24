@@ -1220,6 +1220,44 @@ impl CoreEngine {
         self.peers.read().await.values().cloned().collect()
     }
 
+    /// Actively broadcast a discovery beacon burst and unicast-probe known peer IPs
+    /// so LAN devices appear or update immediately without waiting for the next timer tick.
+    pub async fn refresh_discovery(&self) -> Result<Vec<PeerInfo>> {
+        let profile = self.profile.read().await.clone();
+        let beacon = DiscoveryBeacon {
+            magic: DISCOVERY_MAGIC.to_string(),
+            endpoint_id: profile.endpoint_id,
+            nickname: profile.nickname,
+            os: profile.os,
+            quic_port: self.node.quic_port,
+            ts_ms: now_epoch_ms(),
+        };
+
+        let known_ips: Vec<std::net::IpAddr> = self
+            .peer_addrs
+            .read()
+            .await
+            .values()
+            .map(|a| a.ip())
+            .collect();
+
+        if let Some(sock) = self.discovery_sock.read().await.clone() {
+            send_beacon(&sock, &beacon).await;
+            for ip in known_ips {
+                send_beacon_to(&sock, &beacon, ip).await;
+            }
+        } else if let Ok(tmp) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            let _ = tmp.set_broadcast(true);
+            send_beacon(&tmp, &beacon).await;
+            for ip in known_ips {
+                send_beacon_to(&tmp, &beacon, ip).await;
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        Ok(self.list_peers().await)
+    }
+
     pub async fn request_pair(&self, peer_id: &str) -> Result<PairingChallenge> {
         let profile = self.profile.read().await.clone();
         let now_ms = now_epoch_ms();

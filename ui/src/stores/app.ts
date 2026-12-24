@@ -21,6 +21,7 @@ import {
   ipcPickDownloadDir,
   ipcPickFiles,
   ipcPickFolderToSend,
+  ipcRefreshPeers,
   ipcRejectTransfer,
   ipcRequestPair,
   ipcRespondPair,
@@ -94,6 +95,7 @@ export const useAppStore = defineStore('app', () => {
   })
 
   const peers = ref<PeerInfo[]>([])
+  const refreshingPeers = ref(false)
   const searchQuery = ref('')
   const selectedPeerId = ref<string | null>(null)
   const messagesByPeer = ref<Record<string, ChatMessage[]>>({})
@@ -329,6 +331,22 @@ export const useAppStore = defineStore('app', () => {
       await selectPeer(peers.value[0].endpoint_id)
     }
     ready.value = true
+  }
+
+  async function refreshPeers() {
+    if (refreshingPeers.value) return
+    refreshingPeers.value = true
+    try {
+      const fresh = await ipcRefreshPeers()
+      for (const peer of fresh) {
+        upsertPeer(peer)
+      }
+      if (!inTauri.value) {
+        await new Promise((r) => window.setTimeout(r, 450))
+      }
+    } finally {
+      refreshingPeers.value = false
+    }
   }
 
   async function selectPeer(peerId: string) {
@@ -679,6 +697,7 @@ export const useAppStore = defineStore('app', () => {
     autostartEnabled,
     relayConfig,
     peers,
+    refreshingPeers,
     searchQuery,
     selectedPeerId,
     selectedPeer,
@@ -699,6 +718,7 @@ export const useAppStore = defineStore('app', () => {
     toggleTheme,
     applyTheme,
     openTools,
+    refreshPeers,
     selectPeer,
     updateNickname,
     startPair,
