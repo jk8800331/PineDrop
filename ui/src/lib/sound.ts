@@ -82,3 +82,13 @@ export function playTransferCompleteSound() {
     { freq: 1318.5, startMs: 140, durationMs: 260, gain: 0.05, type: 'sine' },
   ])
 }
+
+/** Energetic double-buzz chime for classic window-shake nudges. */
+export function playNudgeSound() {
+  playSequence([
+    { freq: 523.25, startMs: 0, durationMs: 85, gain: 0.1, type: 'triangle' },
+    { freq: 783.99, startMs: 65, durationMs: 95, gain: 0.11, type: 'triangle' },
+    { freq: 523.25, startMs: 170, durationMs: 85, gain: 0.1, type: 'triangle' },
+    { freq: 1046.5, startMs: 235, durationMs: 160, gain: 0.1, type: 'sine' },
+  ])
+}

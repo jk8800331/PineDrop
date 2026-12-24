@@ -191,6 +191,10 @@ pub enum ControlFrame {
     FileCancel {
         task_id: String,
     },
+    Nudge {
+        nudge_id: String,
+        ts_ms: i64,
+    },
 }
 
 /// Header sent at the beginning of each `ALPN_FILE` transfer stream.
@@ -326,6 +330,22 @@ mod tests {
         assert_eq!(len, encoded.len() - 4);
         match decode_frame(&encoded[4..]).unwrap() {
             ControlFrame::ChatText { text, .. } => assert_eq!(text, "你好 PineDrop"),
+            _ => panic!("unexpected frame variant"),
+        }
+    }
+
+    #[test]
+    fn nudge_frame_roundtrip() {
+        let frame = ControlFrame::Nudge {
+            nudge_id: "n1".into(),
+            ts_ms: 1_700_000_000_123,
+        };
+        let encoded = encode_frame(&frame, MAX_CTRL_FRAME_SIZE).unwrap();
+        match decode_frame(&encoded[4..]).unwrap() {
+            ControlFrame::Nudge { nudge_id, ts_ms } => {
+                assert_eq!(nudge_id, "n1");
+                assert_eq!(ts_ms, 1_700_000_000_123);
+            }
             _ => panic!("unexpected frame variant"),
         }
     }

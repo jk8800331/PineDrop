@@ -147,10 +147,22 @@ pub fn validate_migration_dirs(old_dir: &Path, new_dir: &Path) -> Result<()> {
 }
 
 fn normalize_abs(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
-        let s = path.to_string_lossy().replace('/', "\\");
-        PathBuf::from(s.trim_end_matches(['\\', '/']))
-    })
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let normalized = path.to_string_lossy().replace(['\\', '/'], sep);
+    let trimmed = normalized.trim_end_matches(['\\', '/']);
+    let source = if trimmed.is_empty() {
+        normalized.as_str()
+    } else {
+        trimmed
+    };
+    let mut out = PathBuf::new();
+    for comp in Path::new(source).components() {
+        out.push(comp);
+    }
+    out
 }
 
 /// Migrate all regular files from `old_dir` into `new_dir`, preserving subdirectory structure.

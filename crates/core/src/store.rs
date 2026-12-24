@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use lan_im_proto::{AckStatus, DeviceOs, PeerInfo, TrustState};
+use lan_im_proto::{AckStatus, DeviceOs, PeerInfo, TransferStatus, TrustState};
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
 
@@ -14,6 +14,20 @@ pub struct StoredMessage {
     pub ts_ms: i64,
     pub status: AckStatus,
     pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredTransfer {
+    pub task_id: String,
+    pub peer_id: String,
+    pub direction: String,
+    pub file_name: String,
+    pub item_count: usize,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub status: TransferStatus,
+    pub saved_path: Option<String>,
+    pub updated_at_ms: i64,
 }
 
 /// SQLite-backed persistence for trusted peers, chat history, settings, and resumable transfers.
@@ -207,20 +221,22 @@ impl LocalStore {
     }
 
     pub async fn list_messages(&self, peer_id: &str, limit: i64) -> Result<Vec<StoredMessage>> {
-        let rows: Vec<(String, String, i64, String, i64, String, Option<String>)> = sqlx::query_as(
-            r#"
+        let mut rows: Vec<(String, String, i64, String, i64, String, Option<String>)> =
+            sqlx::query_as(
+                r#"
             SELECT msg_id, peer_id, incoming, text, ts_ms, status, reply_to
             FROM messages
             WHERE peer_id = ?1
-            ORDER BY ts_ms ASC
+            ORDER BY ts_ms DESC
             LIMIT ?2
             "#,
-        )
-        .bind(peer_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+            )
+            .bind(peer_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
 
+        rows.reverse();
         Ok(rows_to_messages(rows))
     }
 
@@ -255,6 +271,182 @@ impl LocalStore {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected())
+    }
+
+    pub async fn upsert_transfer(&self, record: &StoredTransfer) -> Result<()> {
+        let status_str = serde_json::to_string(&record.status)?
+            .trim_matches('"')
+            .to_string();
+        let meta_json = serde_json::json!({
+            "file_name": record.file_name,
+            "item_count": record.item_count,
+        })
+        .to_string();
+        sqlx::query(
+            r#"
+            INSERT INTO transfers (
+                task_id, peer_id, direction, total_bytes, bytes_done, status, items_json, target_dir, updated_at_ms
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(task_id) DO UPDATE SET
+                bytes_done = excluded.bytes_done,
+                status = excluded.status,
+                items_json = excluded.items_json,
+                target_dir = COALESCE(excluded.target_dir, transfers.target_dir),
+                updated_at_ms = excluded.updated_at_ms
+            "#,
+        )
+        .bind(&record.task_id)
+        .bind(&record.peer_id)
+        .bind(&record.direction)
+        .bind(record.total_bytes as i64)
+        .bind(record.bytes_done as i64)
+        .bind(status_str)
+        .bind(meta_json)
+        .bind(&record.saved_path)
+        .bind(record.updated_at_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_transfer_state(
+        &self,
+        task_id: &str,
+        status: TransferStatus,
+        bytes_done: Option<u64>,
+        saved_path: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let status_str = serde_json::to_string(&status)?
+            .trim_matches('"')
+            .to_string();
+        sqlx::query(
+            r#"
+            UPDATE transfers
+            SET status = CASE
+                    WHEN status IN ('completed', 'rejected', 'cancelled', 'failed')
+                         AND ?1 IN ('offered', 'pending', 'transferring', 'paused')
+                    THEN status
+                    ELSE ?1
+                END,
+                bytes_done = COALESCE(?2, bytes_done),
+                target_dir = COALESCE(?3, target_dir),
+                updated_at_ms = ?4
+            WHERE task_id = ?5
+            "#,
+        )
+        .bind(status_str)
+        .bind(bytes_done.map(|v| v as i64))
+        .bind(saved_path)
+        .bind(now_ms)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_transfers(
+        &self,
+        peer_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<StoredTransfer>> {
+        type TransferRow = (
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            Option<String>,
+            i64,
+        );
+        let rows: Vec<TransferRow> = if let Some(pid) = peer_id {
+            sqlx::query_as(
+                r#"
+                SELECT task_id, peer_id, direction, total_bytes, bytes_done, status, items_json, target_dir, updated_at_ms
+                FROM transfers
+                WHERE peer_id = ?1
+                ORDER BY updated_at_ms DESC
+                LIMIT ?2
+                "#,
+            )
+            .bind(pid)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                r#"
+                SELECT task_id, peer_id, direction, total_bytes, bytes_done, status, items_json, target_dir, updated_at_ms
+                FROM transfers
+                ORDER BY updated_at_ms DESC
+                LIMIT ?1
+                "#,
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?
+        };
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    task_id,
+                    peer_id,
+                    direction,
+                    total_bytes,
+                    bytes_done,
+                    status,
+                    items_json,
+                    saved_path,
+                    updated_at_ms,
+                )| {
+                    let parsed_status = serde_json::from_str(&format!("\"{status}\""))
+                        .unwrap_or(TransferStatus::Completed);
+                    let meta: serde_json::Value =
+                        serde_json::from_str(&items_json).unwrap_or_default();
+                    let file_name = meta
+                        .get("file_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("文件")
+                        .to_string();
+                    let item_count =
+                        meta.get("item_count").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    StoredTransfer {
+                        task_id,
+                        peer_id,
+                        direction,
+                        file_name,
+                        item_count,
+                        bytes_done: bytes_done.max(0) as u64,
+                        total_bytes: total_bytes.max(0) as u64,
+                        status: parsed_status,
+                        saved_path,
+                        updated_at_ms,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    pub async fn clear_transfers(&self, peer_id: &str) -> Result<u64> {
+        let done = sqlx::query("DELETE FROM transfers WHERE peer_id = ?1")
+            .bind(peer_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    pub async fn is_known_transfer_path(&self, path: &str) -> Result<bool> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM transfers WHERE target_dir = ?1 LIMIT 1")
+                .bind(path)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.is_some())
     }
 
     pub async fn index_file(

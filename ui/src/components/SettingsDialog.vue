@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { Bell, FolderOpen, Server, Volume2, X } from 'lucide-vue-next'
+import { Bell, FolderOpen, Keyboard, RotateCcw, Server, Vibrate, Volume2, X } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import { useI18n, type Locale } from '@/lib/i18n'
+import {
+  DEFAULT_NUDGE_SHORTCUT,
+  DEFAULT_SCREENSHOT_SHORTCUT,
+  formatShortcut,
+  recordShortcutFromEvent,
+  type SendShortcutMode,
+} from '@/lib/shortcuts'
 import type { RelayModeConfig } from '@/lib/types'
 import { formatBytes } from '@/lib/utils'
 import { useAppStore } from '@/stores/app'
@@ -16,8 +23,13 @@ const dirDraft = ref(store.profile.download_dir)
 const autoAcceptDraft = ref(store.autoAcceptFromTrusted)
 const notifyDraft = ref(store.notifyEnabled)
 const soundDraft = ref(store.soundEnabled)
+const nudgeDraft = ref(store.nudgeEnabled)
 const startMinDraft = ref(store.startMinimized)
 const bwLimitDraft = ref(store.bandwidthLimitMbps)
+const sendShortcutDraft = ref<SendShortcutMode>(store.sendShortcut)
+const screenshotShortcutDraft = ref(store.screenshotShortcut)
+const nudgeShortcutDraft = ref(store.nudgeShortcut)
+const recordingTarget = ref<'screenshot' | 'nudge' | null>(null)
 const autostartDraft = ref(store.autostartEnabled)
 const relayModeDraft = ref<RelayModeConfig>(store.relayConfig.mode)
 const relayUrlDraft = ref(store.relayConfig.relay_urls[0] ?? '')
@@ -39,8 +51,13 @@ watch(
       autoAcceptDraft.value = store.autoAcceptFromTrusted
       notifyDraft.value = store.notifyEnabled
       soundDraft.value = store.soundEnabled
+      nudgeDraft.value = store.nudgeEnabled
       startMinDraft.value = store.startMinimized
       bwLimitDraft.value = store.bandwidthLimitMbps
+      sendShortcutDraft.value = store.sendShortcut
+      screenshotShortcutDraft.value = store.screenshotShortcut
+      nudgeShortcutDraft.value = store.nudgeShortcut
+      recordingTarget.value = null
       autostartDraft.value = store.autostartEnabled
       relayModeDraft.value = store.relayConfig.mode
       relayUrlDraft.value = store.relayConfig.relay_urls[0] ?? ''
@@ -62,6 +79,36 @@ async function handlePickDir() {
   }
 }
 
+function startRecording(target: 'screenshot' | 'nudge') {
+  recordingTarget.value = recordingTarget.value === target ? null : target
+  feedback.value = null
+}
+
+function handleShortcutKeydown(e: KeyboardEvent, target: 'screenshot' | 'nudge') {
+  if (recordingTarget.value !== target) return
+  e.preventDefault()
+  e.stopPropagation()
+  if (e.key === 'Escape') {
+    recordingTarget.value = null
+    return
+  }
+  const recorded = recordShortcutFromEvent(e)
+  if (!recorded) return
+  if (target === 'screenshot') {
+    screenshotShortcutDraft.value = recorded
+  } else {
+    nudgeShortcutDraft.value = recorded
+  }
+  recordingTarget.value = null
+  feedback.value = null
+}
+
+const shortcutConflict = computed(() => {
+  const s = screenshotShortcutDraft.value.trim().toLowerCase()
+  const n = nudgeShortcutDraft.value.trim().toLowerCase()
+  return s !== '' && n !== '' && s === n
+})
+
 async function handleTestNotify() {
   testing.value = true
   try {
@@ -69,8 +116,12 @@ async function handleTestNotify() {
       auto_accept_from_trusted: autoAcceptDraft.value,
       notify_enabled: notifyDraft.value,
       sound_enabled: soundDraft.value,
+      nudge_enabled: nudgeDraft.value,
       start_minimized: startMinDraft.value,
       bandwidth_limit_mbps: Math.max(0, Number(bwLimitDraft.value) || 0),
+      send_shortcut: sendShortcutDraft.value,
+      screenshot_shortcut: screenshotShortcutDraft.value,
+      nudge_shortcut: nudgeShortcutDraft.value,
     })
     await store.testNotificationAndSound()
     feedback.value = {
@@ -88,6 +139,10 @@ async function handleTestNotify() {
 }
 
 async function save() {
+  if (shortcutConflict.value) {
+    feedback.value = { type: 'err', text: t('shortcutConflictError') }
+    return
+  }
   saving.value = true
   feedback.value = null
   try {
@@ -96,8 +151,12 @@ async function save() {
       auto_accept_from_trusted: autoAcceptDraft.value,
       notify_enabled: notifyDraft.value,
       sound_enabled: soundDraft.value,
+      nudge_enabled: nudgeDraft.value,
       start_minimized: startMinDraft.value,
       bandwidth_limit_mbps: Math.max(0, Number(bwLimitDraft.value) || 0),
+      send_shortcut: sendShortcutDraft.value,
+      screenshot_shortcut: screenshotShortcutDraft.value,
+      nudge_shortcut: nudgeShortcutDraft.value,
     })
     if (store.inTauri) {
       await store.saveAutostart(autostartDraft.value)
@@ -257,6 +316,26 @@ async function save() {
               class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
             />
           </label>
+
+          <div class="flex items-center justify-between gap-2 border-t border-border pt-2 text-xs">
+            <label class="flex flex-1 cursor-pointer items-center gap-1.5">
+              <Vibrate class="h-3.5 w-3.5 text-muted" />
+              <div>
+                <div class="font-medium">{{ t('nudgeToggleTitle') }}</div>
+                <div class="text-[11px] text-muted">{{ t('nudgeToggleDesc') }}</div>
+              </div>
+            </label>
+            <div class="flex items-center gap-2">
+              <Button variant="outline" size="sm" @click="store.testWindowShake">
+                {{ t('testNudgeBtn') }}
+              </Button>
+              <input
+                v-model="nudgeDraft"
+                type="checkbox"
+                class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
+              />
+            </div>
+          </div>
         </div>
 
         <!-- Startup & Speed Limit -->
@@ -292,6 +371,116 @@ async function save() {
               class="h-7 w-20 rounded-md border border-border bg-surface px-2 text-right font-mono text-xs focus:border-accent focus:outline-none"
             />
           </div>
+        </div>
+
+        <!-- Keyboard Shortcuts -->
+        <div class="space-y-2.5 rounded-xl border border-border bg-surface-elevated p-3">
+          <div class="flex items-center gap-2 text-xs font-medium">
+            <Keyboard class="h-3.5 w-3.5 text-accent" />
+            <span>{{ t('shortcutsSectionTitle') }}</span>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 text-xs">
+            <span class="text-muted">{{ t('shortcutSendLabel') }}</span>
+            <select
+              v-model="sendShortcutDraft"
+              class="h-8 rounded-md border border-border bg-surface px-2 text-xs text-foreground focus:border-accent focus:outline-none"
+            >
+              <option value="enter">{{ t('shortcutSendEnter') }}</option>
+              <option value="ctrl_enter">{{ t('shortcutSendCtrlEnter') }}</option>
+            </select>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-border pt-2 text-xs">
+            <span class="text-muted">{{ t('shortcutScreenshotLabel') }}</span>
+            <div class="flex items-center gap-1">
+              <button
+                type="button"
+                :class="[
+                  'h-7 min-w-[116px] rounded-md border px-2.5 font-mono text-[11px] transition-colors cursor-pointer focus:outline-none',
+                  recordingTarget === 'screenshot'
+                    ? 'border-accent bg-accent-soft text-accent'
+                    : 'border-border bg-surface text-foreground hover:border-border-strong',
+                ]"
+                @click="startRecording('screenshot')"
+                @keydown="handleShortcutKeydown($event, 'screenshot')"
+                @blur="recordingTarget === 'screenshot' && (recordingTarget = null)"
+              >
+                {{
+                  recordingTarget === 'screenshot'
+                    ? t('shortcutRecordPlaceholder')
+                    : screenshotShortcutDraft
+                      ? formatShortcut(screenshotShortcutDraft)
+                      : t('shortcutUnset')
+                }}
+              </button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                :title="t('shortcutClear')"
+                @click="screenshotShortcutDraft = ''"
+              >
+                <X class="h-3 w-3" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                :title="t('shortcutReset')"
+                @click="screenshotShortcutDraft = DEFAULT_SCREENSHOT_SHORTCUT"
+              >
+                <RotateCcw class="h-3 w-3" />
+              </Button>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-border pt-2 text-xs">
+            <span class="text-muted">{{ t('shortcutNudgeLabel') }}</span>
+            <div class="flex items-center gap-1">
+              <button
+                type="button"
+                :class="[
+                  'h-7 min-w-[116px] rounded-md border px-2.5 font-mono text-[11px] transition-colors cursor-pointer focus:outline-none',
+                  recordingTarget === 'nudge'
+                    ? 'border-accent bg-accent-soft text-accent'
+                    : 'border-border bg-surface text-foreground hover:border-border-strong',
+                ]"
+                @click="startRecording('nudge')"
+                @keydown="handleShortcutKeydown($event, 'nudge')"
+                @blur="recordingTarget === 'nudge' && (recordingTarget = null)"
+              >
+                {{
+                  recordingTarget === 'nudge'
+                    ? t('shortcutRecordPlaceholder')
+                    : nudgeShortcutDraft
+                      ? formatShortcut(nudgeShortcutDraft)
+                      : t('shortcutUnset')
+                }}
+              </button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                :title="t('shortcutClear')"
+                @click="nudgeShortcutDraft = ''"
+              >
+                <X class="h-3 w-3" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                :title="t('shortcutReset')"
+                @click="nudgeShortcutDraft = DEFAULT_NUDGE_SHORTCUT"
+              >
+                <RotateCcw class="h-3 w-3" />
+              </Button>
+            </div>
+          </div>
+
+          <p v-if="shortcutConflict" class="text-[11px] text-danger">
+            {{ t('shortcutConflictError') }}
+          </p>
+          <p v-else class="text-[11px] leading-relaxed text-muted">
+            {{ t('shortcutHint') }}
+          </p>
         </div>
 
         <label class="flex cursor-pointer items-center justify-between rounded-xl border border-border bg-surface-elevated px-3.5 py-2.5">
