@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { Check, Copy, Link2, Megaphone, QrCode, X } from 'lucide-vue-next'
+import { Check, Copy, Link2, Megaphone, QrCode, RefreshCw, X } from 'lucide-vue-next'
 import QRCode from 'qrcode'
 import { computed, ref, watch } from 'vue'
 import Button from '@/components/ui/Button.vue'
 import { useI18n } from '@/lib/i18n'
+import type { LocalIpOption } from '@/lib/ipc'
 import { useAppStore } from '@/stores/app'
 
 const store = useAppStore()
@@ -12,6 +13,8 @@ const { t } = useI18n()
 const qrDataUrl = ref('')
 const myUri = ref('')
 const copiedKey = ref<string | null>(null)
+const refreshingIps = ref(false)
+const ipErr = ref('')
 
 const broadcastText = ref('')
 const selectedBroadcastIds = ref<string[]>([])
@@ -26,6 +29,43 @@ const onlineTrusted = computed(() =>
   store.peers.filter((p) => p.trust_state === 'trusted' && p.online),
 )
 
+const activeIpOption = computed(() =>
+  store.localIps.find((item) => item.ip === store.selectedLocalIp) ?? null,
+)
+
+function formatIpOption(item: LocalIpOption): string {
+  const tags: string[] = []
+  if (item.is_recommended) tags.push(t('qrIpRecommended'))
+  if (item.is_virtual) tags.push(t('qrIpVirtual'))
+  const suffix = tags.length > 0 ? ` (${tags.join(' · ')})` : ''
+  return `${item.ip} · ${item.interface_name}${suffix}`
+}
+
+async function refreshLocalIps() {
+  if (refreshingIps.value) return
+  refreshingIps.value = true
+  ipErr.value = ''
+  try {
+    await store.loadLocalIps()
+    myUri.value = await store.getDirectConnectUri()
+  } catch (err) {
+    ipErr.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    refreshingIps.value = false
+  }
+}
+
+async function handleIpChange(event: Event) {
+  const target = event.target as HTMLSelectElement
+  ipErr.value = ''
+  try {
+    await store.selectLocalIp(target.value)
+    myUri.value = await store.getDirectConnectUri()
+  } catch (err) {
+    ipErr.value = err instanceof Error ? err.message : String(err)
+  }
+}
+
 watch(
   () => store.toolsOpen,
   async (open) => {
@@ -33,7 +73,9 @@ watch(
       broadcastMsg.value = ''
       manualMsg.value = ''
       manualErr.value = ''
+      ipErr.value = ''
       selectedBroadcastIds.value = onlineTrusted.value.map((p) => p.endpoint_id)
+      await store.loadLocalIps()
       myUri.value = await store.getDirectConnectUri()
       if (store.webdropStatus.url) {
         qrDataUrl.value = await QRCode.toDataURL(store.webdropStatus.url, { width: 200, margin: 1 })
@@ -146,9 +188,45 @@ async function handleManualConnect() {
       <div v-if="store.toolsTab === 'qr'" class="mt-4 flex flex-col items-center text-center">
         <p class="text-xs leading-relaxed text-muted">{{ t('qrDesc') }}</p>
 
+        <div class="mt-3 mb-4 w-full text-left">
+          <div class="mb-1.5 flex items-center justify-between">
+            <label for="webdrop-ip-select" class="text-[11px] font-medium text-muted">
+              {{ t('qrIpLabel') }}
+            </label>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-surface-muted hover:text-foreground cursor-pointer disabled:opacity-50"
+              :title="t('qrIpRefresh')"
+              :disabled="refreshingIps"
+              @click="refreshLocalIps"
+            >
+              <RefreshCw :class="['h-3 w-3', refreshingIps ? 'animate-spin' : '']" />
+              {{ t('qrIpRefresh') }}
+            </button>
+          </div>
+          <select
+            id="webdrop-ip-select"
+            :value="store.selectedLocalIp"
+            :disabled="store.localIps.length === 0"
+            class="h-9 w-full rounded-lg border border-border bg-surface-elevated px-2.5 font-mono text-xs text-foreground focus:border-accent focus:outline-none disabled:opacity-60"
+            @change="handleIpChange"
+          >
+            <option v-if="store.localIps.length === 0" value="">{{ t('qrIpEmpty') }}</option>
+            <option v-for="item in store.localIps" :key="item.ip" :value="item.ip">
+              {{ formatIpOption(item) }}
+            </option>
+          </select>
+          <p v-if="activeIpOption?.is_virtual" class="mt-1.5 text-[11px] leading-snug text-amber-600 dark:text-amber-400">
+            {{ t('qrIpVirtualHint') }}
+          </p>
+          <p v-if="ipErr" class="mt-1.5 text-[11px] leading-snug text-danger">
+            {{ ipErr }}
+          </p>
+        </div>
+
         <div
           v-if="store.webdropStatus.running && qrDataUrl"
-          class="my-4 flex flex-col items-center gap-2 rounded-2xl border border-border bg-white p-3"
+          class="mb-4 flex flex-col items-center gap-2 rounded-2xl border border-border bg-white p-3"
         >
           <img :src="qrDataUrl" alt="QR Code" class="h-44 w-44" />
         </div>
@@ -225,6 +303,36 @@ async function handleManualConnect() {
 
       <!-- Manual Connect -->
       <div v-else class="mt-4 space-y-3">
+        <div>
+          <div class="mb-1.5 flex items-center justify-between">
+            <label for="manual-ip-select" class="text-xs font-medium text-muted">
+              {{ t('qrIpLabel') }}
+            </label>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-surface-muted hover:text-foreground cursor-pointer disabled:opacity-50"
+              :title="t('qrIpRefresh')"
+              :disabled="refreshingIps"
+              @click="refreshLocalIps"
+            >
+              <RefreshCw :class="['h-3 w-3', refreshingIps ? 'animate-spin' : '']" />
+              {{ t('qrIpRefresh') }}
+            </button>
+          </div>
+          <select
+            id="manual-ip-select"
+            :value="store.selectedLocalIp"
+            :disabled="store.localIps.length === 0"
+            class="h-9 w-full rounded-lg border border-border bg-surface-elevated px-2.5 font-mono text-xs text-foreground focus:border-accent focus:outline-none disabled:opacity-60"
+            @change="handleIpChange"
+          >
+            <option v-if="store.localIps.length === 0" value="">{{ t('qrIpEmpty') }}</option>
+            <option v-for="item in store.localIps" :key="item.ip" :value="item.ip">
+              {{ formatIpOption(item) }}
+            </option>
+          </select>
+        </div>
+
         <div>
           <label class="text-xs font-medium text-muted">{{ t('manualMyUri') }}</label>
           <div class="mt-1.5 flex items-center gap-2 rounded-lg border border-border bg-surface-muted/60 px-2.5 py-2">

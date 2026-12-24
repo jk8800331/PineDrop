@@ -27,6 +27,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 directories = "6"
 iroh = "1"
 socket2 = "0.6"
+netdev = "0.48"
 clap = { version = "4", features = ["derive"] }
 
 lan-im-proto = { path = "crates/proto" }

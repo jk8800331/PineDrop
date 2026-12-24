@@ -12,6 +12,7 @@ import {
   ipcGetPreferences,
   ipcGetProfile,
   ipcGetRelayConfig,
+  ipcListLocalIps,
   ipcListMessages,
   ipcListPeers,
   ipcManualConnect,
@@ -37,6 +38,7 @@ import {
   ipcSetPreferences,
   ipcSetRelayConfig,
   ipcSetTrayUnreadCount,
+  ipcSetWebDropIp,
   ipcStartWebDrop,
   ipcStopWebDrop,
   ipcSubscribeCoreEvents,
@@ -46,6 +48,7 @@ import {
   isTauriRuntime,
   type CoreEvent,
   type DownloadDirChangeResult,
+  type LocalIpOption,
   type TransferProgressPayload,
   type UserPreferences,
   type WebDropStatus,
@@ -134,7 +137,13 @@ export const useAppStore = defineStore('app', () => {
     url: null,
     port: null,
     token: null,
+    selected_ip: null,
   })
+  const localIps = ref<LocalIpOption[]>([])
+  const LOCAL_IP_STORAGE_KEY = 'pinedrop-local-ip'
+  const selectedLocalIp = ref(
+    typeof window !== 'undefined' ? (window.localStorage.getItem(LOCAL_IP_STORAGE_KEY) ?? '') : '',
+  )
 
   const transferDrawerOpen = ref(true)
   const settingsOpen = ref(false)
@@ -464,8 +473,35 @@ export const useAppStore = defineStore('app', () => {
     return sent.length
   }
 
-  async function getDirectConnectUri(): Promise<string> {
-    return ipcGetDirectConnectUri()
+  async function loadLocalIps(): Promise<LocalIpOption[]> {
+    const list = await ipcListLocalIps()
+    localIps.value = list
+    const runningIp = webdropStatus.value.running ? webdropStatus.value.selected_ip : null
+    if (runningIp && list.some((item) => item.ip === runningIp)) {
+      selectedLocalIp.value = runningIp
+    } else if (!selectedLocalIp.value || !list.some((item) => item.ip === selectedLocalIp.value)) {
+      const preferred = list.find((item) => item.is_recommended) ?? list[0]
+      selectedLocalIp.value = preferred?.ip ?? ''
+    }
+    return list
+  }
+
+  async function selectLocalIp(ip: string) {
+    selectedLocalIp.value = ip
+    if (typeof window !== 'undefined') {
+      if (ip) {
+        window.localStorage.setItem(LOCAL_IP_STORAGE_KEY, ip)
+      } else {
+        window.localStorage.removeItem(LOCAL_IP_STORAGE_KEY)
+      }
+    }
+    if (webdropStatus.value.running && ip) {
+      webdropStatus.value = await ipcSetWebDropIp(ip)
+    }
+  }
+
+  async function getDirectConnectUri(ip?: string): Promise<string> {
+    return ipcGetDirectConnectUri(ip ?? (selectedLocalIp.value || undefined))
   }
 
   async function manualConnect(target: string, nicknameHint?: string): Promise<string> {
@@ -703,7 +739,7 @@ export const useAppStore = defineStore('app', () => {
     if (webdropStatus.value.running) {
       webdropStatus.value = await ipcStopWebDrop()
     } else {
-      webdropStatus.value = await ipcStartWebDrop()
+      webdropStatus.value = await ipcStartWebDrop(selectedLocalIp.value || undefined)
     }
   }
 
@@ -749,6 +785,8 @@ export const useAppStore = defineStore('app', () => {
     transfers,
     activeTransferCount,
     webdropStatus,
+    localIps,
+    selectedLocalIp,
     transferDrawerOpen,
     settingsOpen,
     toolsOpen,
@@ -768,6 +806,8 @@ export const useAppStore = defineStore('app', () => {
     searchActiveMessages,
     clearActiveMessages,
     broadcastText,
+    loadLocalIps,
+    selectLocalIp,
     getDirectConnectUri,
     manualConnect,
     pickAndSendFilesNative,

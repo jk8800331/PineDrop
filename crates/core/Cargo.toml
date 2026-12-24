@@ -22,4 +22,5 @@ sqlx.workspace = true
 uuid.workspace = true
 directories.workspace = true
 socket2.workspace = true
+netdev.workspace = true
 iroh = { workspace = true, optional = true }

@@ -190,7 +190,16 @@ impl CoreEngine {
 
     /// Return a copyable `endpoint_id@lan_ip:quic_port` string for manual pairing.
     pub async fn direct_connect_uri(&self) -> String {
-        let ip = detect_local_ipv4()
+        self.direct_connect_uri_with_ip(None).await
+    }
+
+    /// Return a copyable `endpoint_id@ip:quic_port` string using an optional explicit IPv4.
+    pub async fn direct_connect_uri_with_ip(&self, preferred_ip: Option<&str>) -> String {
+        let ip = preferred_ip
+            .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+            .filter(|v4| !v4.is_unspecified())
+            .map(std::net::IpAddr::V4)
+            .or_else(detect_local_ipv4)
             .map(|i| i.to_string())
             .unwrap_or_else(|| "127.0.0.1".to_string());
         format!(

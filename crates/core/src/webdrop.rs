@@ -3,6 +3,7 @@
 //!
 //! Zero external web-framework dependencies: built directly on `tokio::net::TcpListener`.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ pub struct WebDropStatus {
     pub url: Option<String>,
     pub port: Option<u16>,
     pub token: Option<String>,
+    pub selected_ip: Option<String>,
 }
 
 pub struct WebDropServer {
@@ -39,6 +41,14 @@ impl Default for WebDropServer {
     }
 }
 
+fn parse_preferred_ipv4(preferred_ip: Option<&str>) -> Option<Ipv4Addr> {
+    preferred_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+        .filter(|ip| !ip.is_unspecified())
+}
+
 impl WebDropServer {
     pub fn new() -> Self {
         Self {
@@ -47,6 +57,7 @@ impl WebDropServer {
                 url: None,
                 port: None,
                 token: None,
+                selected_ip: None,
             })),
             shutdown_tx: Arc::new(RwLock::new(None)),
         }
@@ -60,15 +71,20 @@ impl WebDropServer {
         &self,
         download_dir: Arc<RwLock<PathBuf>>,
         events: broadcast::Sender<CoreEvent>,
+        preferred_ip: Option<String>,
     ) -> Result<WebDropStatus> {
         if self.status.read().await.running {
+            if let Some(ip) = parse_preferred_ipv4(preferred_ip.as_deref()) {
+                return self.set_ip(ip.to_string()).await;
+            }
             return Ok(self.status.read().await.clone());
         }
 
         let listener = TcpListener::bind("0.0.0.0:0").await?;
         let port = listener.local_addr()?.port();
-        let ip = detect_local_ipv4()
+        let ip = parse_preferred_ipv4(preferred_ip.as_deref())
             .map(|i| i.to_string())
+            .or_else(|| detect_local_ipv4().map(|i| i.to_string()))
             .unwrap_or_else(|| "127.0.0.1".to_string());
         let token = Uuid::new_v4().simple().to_string()[..8].to_string();
         let url = format!("http://{ip}:{port}/?t={token}");
@@ -81,6 +97,7 @@ impl WebDropServer {
             url: Some(url.clone()),
             port: Some(port),
             token: Some(token.clone()),
+            selected_ip: Some(ip),
         };
         *self.status.write().await = st.clone();
 
@@ -113,10 +130,27 @@ impl WebDropServer {
                 url: None,
                 port: None,
                 token: None,
+                selected_ip: None,
             };
         });
 
         Ok(st)
+    }
+
+    /// Update the advertised IPv4 address used in the QR URL without restarting the listener
+    /// (the server binds to `0.0.0.0`).
+    pub async fn set_ip(&self, ip: String) -> Result<WebDropStatus> {
+        let parsed = parse_preferred_ipv4(Some(&ip))
+            .ok_or_else(|| anyhow::anyhow!("Invalid IPv4 address: {ip}"))?;
+        let ip_str = parsed.to_string();
+        let mut guard = self.status.write().await;
+        if guard.running {
+            if let (Some(port), Some(token)) = (guard.port, guard.token.as_deref()) {
+                guard.url = Some(format!("http://{ip_str}:{port}/?t={token}"));
+                guard.selected_ip = Some(ip_str);
+            }
+        }
+        Ok(guard.clone())
     }
 
     pub async fn stop(&self) -> WebDropStatus {
@@ -128,6 +162,7 @@ impl WebDropServer {
             url: None,
             port: None,
             token: None,
+            selected_ip: None,
         };
         *self.status.write().await = st.clone();
         st

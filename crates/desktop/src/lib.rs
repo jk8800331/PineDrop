@@ -4,10 +4,11 @@ use std::sync::Arc;
 use lan_im_core::{
     config::AppConfig,
     engine::{CoreEngine, CoreEvent, TransferProgress},
+    network::list_local_ipv4_options,
     pairing::PairingChallenge,
     store::StoredMessage,
-    DownloadDirChangeResult, LocalProfile, PeerInfo, RelayConfig, UserPreferences, WebDropServer,
-    WebDropStatus,
+    DownloadDirChangeResult, LocalIpOption, LocalProfile, PeerInfo, RelayConfig, UserPreferences,
+    WebDropServer, WebDropStatus,
 };
 use tauri::{
     ipc::Channel,
@@ -56,8 +57,16 @@ async fn refresh_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, Stri
 }
 
 #[tauri::command]
-async fn get_direct_connect_uri(state: State<'_, AppState>) -> Result<String, String> {
-    Ok(state.engine.direct_connect_uri().await)
+async fn get_direct_connect_uri(
+    state: State<'_, AppState>,
+    ip: Option<String>,
+) -> Result<String, String> {
+    Ok(state.engine.direct_connect_uri_with_ip(ip.as_deref()).await)
+}
+
+#[tauri::command]
+async fn list_local_ips() -> Result<Vec<LocalIpOption>, String> {
+    Ok(list_local_ipv4_options())
 }
 
 #[tauri::command]
@@ -400,15 +409,27 @@ async fn webdrop_status(state: State<'_, AppState>) -> Result<WebDropStatus, Str
 }
 
 #[tauri::command]
-async fn start_webdrop(state: State<'_, AppState>) -> Result<WebDropStatus, String> {
+async fn start_webdrop(
+    state: State<'_, AppState>,
+    ip: Option<String>,
+) -> Result<WebDropStatus, String> {
     state
         .webdrop
-        .start(state.webdrop_dir.clone(), {
-            // Re-use engine broadcast channel via helper getter.
-            state.engine.events_sender()
-        })
+        .start(
+            state.webdrop_dir.clone(),
+            {
+                // Re-use engine broadcast channel via helper getter.
+                state.engine.events_sender()
+            },
+            ip,
+        )
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_webdrop_ip(state: State<'_, AppState>, ip: String) -> Result<WebDropStatus, String> {
+    state.webdrop.set_ip(ip).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -640,6 +661,7 @@ pub fn run() {
             list_peers,
             refresh_peers,
             get_direct_connect_uri,
+            list_local_ips,
             manual_connect,
             request_pair,
             respond_pair,
@@ -672,6 +694,7 @@ pub fn run() {
             set_tray_unread_count,
             webdrop_status,
             start_webdrop,
+            set_webdrop_ip,
             stop_webdrop,
             send_test_notification,
             open_download_dir,
