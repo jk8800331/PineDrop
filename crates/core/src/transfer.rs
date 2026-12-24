@@ -47,6 +47,70 @@ pub fn resolve_safe_target(download_dir: &Path, raw_rel_path: &str) -> Result<Pa
     Ok(candidate)
 }
 
+/// Collect `(local_path, safe_rel_path, byte_size)` entries from a mix of files and folders.
+/// Directories are traversed recursively while preserving their root folder name and skipping symlinks.
+pub async fn collect_transfer_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String, u64)>> {
+    let mut collected = Vec::new();
+    for raw in paths {
+        let meta = match tokio::fs::symlink_metadata(raw).await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            let name = raw
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let safe = sanitize_rel_path(&name)?;
+            collected.push((raw.clone(), safe, meta.len()));
+        } else if meta.is_dir() {
+            let root_name = raw
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("folder")
+                .to_string();
+            let mut stack = vec![raw.clone()];
+            while let Some(dir) = stack.pop() {
+                let mut entries = match tokio::fs::read_dir(&dir).await {
+                    Ok(rd) => rd,
+                    Err(_) => continue,
+                };
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let path = entry.path();
+                    let ft = match entry.file_type().await {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        stack.push(path);
+                    } else if ft.is_file() {
+                        let rel = match path.strip_prefix(raw) {
+                            Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                            Err(_) => continue,
+                        };
+                        let joined = format!("{root_name}/{rel}");
+                        if let Ok(safe) = sanitize_rel_path(&joined) {
+                            let size = tokio::fs::metadata(&path)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            collected.push((path, safe, size));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(collected)
+}
+
 /// Compute total bytes for a batch of offer items.
 pub fn total_offer_bytes(items: &[FileOfferItem]) -> u64 {
     items.iter().map(|item| item.size).sum()
@@ -239,5 +303,28 @@ mod tests {
         let sub = base.join("inside");
         assert!(validate_migration_dirs(&base, &sub).is_err());
         assert!(validate_migration_dirs(&base, &base).is_ok());
+    }
+
+    #[tokio::test]
+    async fn collect_transfer_paths_expands_folders() {
+        let base = std::env::temp_dir().join(format!("pinedrop-walk-{}", uuid::Uuid::new_v4()));
+        let folder = base.join("assets");
+        tokio::fs::create_dir_all(folder.join("icons"))
+            .await
+            .unwrap();
+        tokio::fs::write(folder.join("readme.md"), b"hi")
+            .await
+            .unwrap();
+        tokio::fs::write(folder.join("icons/logo.png"), b"1234")
+            .await
+            .unwrap();
+
+        let entries = collect_transfer_paths(&[folder.clone()]).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        let rels: Vec<String> = entries.iter().map(|(_, r, _)| r.clone()).collect();
+        assert!(rels.contains(&"assets/readme.md".to_string()));
+        assert!(rels.contains(&"assets/icons/logo.png".to_string()));
+
+        let _ = tokio::fs::remove_dir_all(&base).await;
     }
 }

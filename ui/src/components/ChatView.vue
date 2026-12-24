@@ -80,6 +80,12 @@ function triggerFilePicker() {
   }
 }
 
+function triggerFolderPicker() {
+  if (store.inTauri) {
+    void store.pickAndSendFolderNative()
+  }
+}
+
 function onFileSelected(e: Event) {
   const input = e.target as HTMLInputElement
   if (!input.files || input.files.length === 0) return
@@ -281,6 +287,15 @@ function onDragLeave(e: DragEvent) {
               <Button variant="ghost" size="sm" @click="triggerFilePicker">
                 <Paperclip class="h-3.5 w-3.5" />
                 发送文件
+              </Button>
+              <Button
+                v-if="store.inTauri"
+                variant="ghost"
+                size="sm"
+                @click="triggerFolderPicker"
+              >
+                <FolderOpen class="h-3.5 w-3.5" />
+                发送文件夹
               </Button>
               <span class="hidden text-[11px] text-muted-foreground sm:inline">
                 局域网 QUIC 直传 · BLAKE3 校验

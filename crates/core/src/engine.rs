@@ -23,8 +23,8 @@ use crate::network::{
 use crate::pairing::PairingChallenge;
 use crate::store::{LocalStore, StoredMessage};
 use crate::transfer::{
-    hash_file_blake3, migrate_download_dir, part_file_path, resolve_safe_target, total_offer_bytes,
-    DownloadDirChangeResult,
+    collect_transfer_paths, hash_file_blake3, migrate_download_dir, part_file_path,
+    resolve_safe_target, total_offer_bytes, DownloadDirChangeResult,
 };
 
 const PEER_OFFLINE_TIMEOUT_MS: i64 = 12_000;
@@ -708,6 +708,10 @@ impl CoreEngine {
         file.seek(std::io::SeekFrom::Start(header.offset)).await?;
 
         let file_name = transfer_label(&entry.items);
+        let prev_bytes: u64 = entry.items[..header.file_index as usize]
+            .iter()
+            .map(|i| i.size)
+            .sum();
         let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
         let mut received = 0u64;
         let started = Instant::now();
@@ -724,7 +728,7 @@ impl CoreEngine {
 
             if last_emit.elapsed() >= PROGRESS_THROTTLE {
                 let secs = started.elapsed().as_secs_f64().max(0.001);
-                let bytes_done = header.offset + received;
+                let bytes_done = prev_bytes + header.offset + received;
                 let _ = self
                     .events
                     .send(CoreEvent::TransferProgress(TransferProgress {
@@ -1065,24 +1069,14 @@ impl CoreEngine {
     }
 
     pub async fn send_files(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<TransferProgress> {
-        let mut items = Vec::new();
-        let mut local_paths = Vec::new();
-        for path in paths {
-            let meta = tokio::fs::metadata(&path)
-                .await
-                .with_context(|| format!("cannot read metadata for {}", path.display()))?;
-            if !meta.is_file() {
-                continue;
-            }
-            let rel_path = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-                .to_string();
+        let expanded = collect_transfer_paths(&paths).await?;
+        let mut items = Vec::with_capacity(expanded.len());
+        let mut local_paths = Vec::with_capacity(expanded.len());
+        for (path, rel_path, size) in expanded {
             let digest = hash_file_blake3(&path).await?;
             items.push(FileOfferItem {
                 rel_path,
-                size: meta.len(),
+                size,
                 blake3: Some(digest),
             });
             local_paths.push(path);
