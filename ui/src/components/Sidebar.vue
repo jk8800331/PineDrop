@@ -16,6 +16,7 @@ import {
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import { useI18n } from '@/lib/i18n'
+import { presenceMeta, presenceTooltip } from '@/lib/presence'
 import type { PeerInfo } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/stores/app'
@@ -104,32 +105,39 @@ function osLabel(os: PeerInfo['os']) {
           <RefreshCw :class="cn('h-3 w-3', store.refreshingPeers && 'animate-spin text-accent')" />
         </button>
       </div>
-      <button
+      <div
         v-for="peer in store.trustedPeers"
         :key="peer.endpoint_id"
-        type="button"
         :class="
           cn(
-            'group mb-1 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer',
+            'group mb-1 flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors',
             store.selectedPeerId === peer.endpoint_id
               ? 'bg-accent-soft/80 text-foreground'
               : 'hover:bg-surface-muted/70 text-foreground',
           )
         "
-        @click="store.selectPeer(peer.endpoint_id)"
       >
-        <div class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-elevated text-muted">
+        <button
+          type="button"
+          class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-elevated text-muted transition-colors hover:border-accent hover:text-foreground cursor-pointer"
+          :title="`${t('viewProfile')} · ${presenceTooltip(peer.presence, peer.status_text, peer.online)}`"
+          @click.stop="store.openPeerProfile(peer.endpoint_id)"
+        >
           <component :is="osIcon(peer)" class="h-4 w-4" />
           <span
             :class="
               cn(
                 'absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-surface',
-                peer.online ? 'bg-accent' : 'bg-muted-foreground/40',
+                presenceMeta(peer.presence, peer.online).dotClass,
               )
             "
           />
-        </div>
-        <div class="min-w-0 flex-1">
+        </button>
+        <button
+          type="button"
+          class="min-w-0 flex-1 text-left cursor-pointer"
+          @click="store.selectPeer(peer.endpoint_id)"
+        >
           <div class="flex items-center justify-between gap-1">
             <span class="truncate text-[13px] font-medium">{{ peer.nickname }}</span>
             <div class="flex items-center gap-1">
@@ -142,13 +150,20 @@ function osLabel(os: PeerInfo['os']) {
               <ShieldCheck class="h-3.5 w-3.5 shrink-0 text-accent" />
             </div>
           </div>
-          <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted tabular-nums">
-            <span>{{ osLabel(peer.os) }}</span>
+          <div
+            class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted tabular-nums"
+            :title="presenceTooltip(peer.presence, peer.status_text, peer.online)"
+          >
+            <span :class="cn('shrink-0 font-medium', presenceMeta(peer.presence, peer.online).textClass)">
+              {{ presenceMeta(peer.presence, peer.online).label }}
+            </span>
             <span class="text-border-strong">·</span>
-            <span class="truncate font-mono">{{ peer.ip_hint ?? t('offline') }}</span>
+            <span class="truncate">
+              {{ peer.online && peer.status_text ? peer.status_text : (peer.ip_hint ?? osLabel(peer.os)) }}
+            </span>
           </div>
-        </div>
-      </button>
+        </button>
+      </div>
 
       <!-- Discovered (Unpaired) -->
       <div class="mt-3 px-2 pt-2 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground">
@@ -166,24 +181,41 @@ function osLabel(os: PeerInfo['os']) {
           )
         "
       >
-        <button
-          type="button"
-          class="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
-          @click="store.selectPeer(peer.endpoint_id)"
-        >
-          <div class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-dashed border-border-strong bg-surface-muted/50 text-muted">
+        <div class="flex min-w-0 flex-1 items-center gap-2.5">
+          <button
+            type="button"
+            class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-dashed border-border-strong bg-surface-muted/50 text-muted transition-colors hover:border-accent hover:text-foreground cursor-pointer"
+            :title="`${t('viewProfile')} · ${presenceTooltip(peer.presence, peer.status_text, peer.online)}`"
+            @click.stop="store.openPeerProfile(peer.endpoint_id)"
+          >
             <component :is="osIcon(peer)" class="h-4 w-4" />
             <span
-              class="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full bg-warning ring-2 ring-surface"
+              :class="
+                cn(
+                  'absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-surface',
+                  presenceMeta(peer.presence, peer.online).dotClass,
+                )
+              "
             />
-          </div>
-          <div class="min-w-0 flex-1">
+          </button>
+          <button
+            type="button"
+            class="min-w-0 flex-1 text-left cursor-pointer"
+            @click="store.selectPeer(peer.endpoint_id)"
+          >
             <div class="truncate text-[13px] font-medium">{{ peer.nickname }}</div>
-            <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
-              <span class="font-mono tabular-nums">{{ peer.ip_hint ?? 'mDNS' }}</span>
+            <div
+              class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted"
+              :title="presenceTooltip(peer.presence, peer.status_text, peer.online)"
+            >
+              <span :class="cn('shrink-0', presenceMeta(peer.presence, peer.online).textClass)">
+                {{ presenceMeta(peer.presence, peer.online).label }}
+              </span>
+              <span class="text-border-strong">·</span>
+              <span class="truncate font-mono tabular-nums">{{ peer.ip_hint ?? 'mDNS' }}</span>
             </div>
-          </div>
-        </button>
+          </button>
+        </div>
         <Button
           v-if="peer.trust_state !== 'pendingoutgoing'"
           variant="outline"
@@ -206,13 +238,42 @@ function osLabel(os: PeerInfo['os']) {
     <!-- Local Profile Footer -->
     <div class="border-t border-border bg-surface-elevated px-3 py-2.5">
       <div class="flex items-center justify-between gap-2">
-        <div class="min-w-0">
-          <div class="truncate text-xs font-medium text-foreground">{{ store.profile.nickname }}</div>
-          <div class="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-muted tabular-nums">
-            <span>{{ t('fingerprint') }} {{ store.profile.fingerprint }}</span>
+        <button
+          type="button"
+          class="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg p-1 -m-1 text-left transition-colors hover:bg-surface-muted/70 cursor-pointer"
+          :title="`${t('editSelfProfile')} · ${presenceTooltip(store.profile.presence, store.profile.status_text, true, true)}`"
+          @click="store.openSelfProfile"
+        >
+          <div class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-accent-soft text-accent">
+            <Laptop v-if="store.profile.os === 'macos'" class="h-4 w-4" />
+            <Monitor v-else class="h-4 w-4" />
+            <span
+              :class="
+                cn(
+                  'absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-surface-elevated',
+                  presenceMeta(store.profile.presence, true, true).dotClass,
+                )
+              "
+            />
           </div>
-        </div>
-        <Badge variant="accent">
+          <div class="min-w-0 flex-1">
+            <div class="truncate text-xs font-medium text-foreground">{{ store.profile.nickname }}</div>
+            <div class="mt-0.5 flex items-center gap-1 text-[10px] text-muted">
+              <span :class="cn('shrink-0 font-medium', presenceMeta(store.profile.presence, true, true).textClass)">
+                {{ presenceMeta(store.profile.presence, true, true).label }}
+              </span>
+              <template v-if="store.profile.status_text">
+                <span class="text-border-strong">·</span>
+                <span class="truncate">{{ store.profile.status_text }}</span>
+              </template>
+              <template v-else>
+                <span class="text-border-strong">·</span>
+                <span class="font-mono tabular-nums">{{ store.profile.fingerprint }}</span>
+              </template>
+            </div>
+          </div>
+        </button>
+        <Badge variant="accent" class="shrink-0">
           <span class="h-1.5 w-1.5 rounded-full bg-accent" />
           {{ store.inTauri ? t('runtimeNative') : t('runtimePreview') }}
         </Badge>

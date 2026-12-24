@@ -10,7 +10,7 @@ use lan_im_core::{
     pairing::PairingChallenge,
     store::{StoredMessage, StoredTransfer},
     DownloadDirChangeResult, LocalIpOption, LocalProfile, PeerInfo, RelayConfig, UserPreferences,
-    WebDropServer, WebDropStatus,
+    UserPresence, WebDropServer, WebDropStatus,
 };
 use serde::Serialize;
 use tauri::{
@@ -55,6 +55,15 @@ async fn update_nickname(
     nickname: String,
 ) -> Result<LocalProfile, String> {
     Ok(state.engine.update_nickname(nickname).await)
+}
+
+#[tauri::command]
+async fn update_presence(
+    state: State<'_, AppState>,
+    presence: UserPresence,
+    status_text: String,
+) -> Result<LocalProfile, String> {
+    Ok(state.engine.update_presence(presence, status_text).await)
 }
 
 #[tauri::command]
@@ -988,6 +997,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_profile,
             update_nickname,
+            update_presence,
             list_peers,
             refresh_peers,
             get_direct_connect_uri,

@@ -49,6 +49,7 @@ import {
   ipcSubscribeTransferProgress,
   ipcTriggerWindowShake,
   ipcUpdateNickname,
+  ipcUpdatePresence,
   ipcWebDropStatus,
   isTauriRuntime,
   type CoreEvent,
@@ -80,6 +81,7 @@ import type {
   ScreenshotCaptureResult,
   StoredTransfer,
   TransferTask,
+  UserPresence,
 } from '@/lib/types'
 
 const FILE_MSG_PREFIX = '[[PINEDROP_FILE]]'
@@ -145,6 +147,8 @@ export const useAppStore = defineStore('app', () => {
     os: 'windows',
     fingerprint: '----',
     download_dir: '',
+    presence: 'online',
+    status_text: '',
   })
 
   const autoAcceptFromTrusted = ref(false)
@@ -178,9 +182,11 @@ export const useAppStore = defineStore('app', () => {
   const toastMessage = ref<{ type: 'info' | 'error'; text: string } | null>(null)
   let toastTimer: number | null = null
   const stagedScreenshot = ref<ScreenshotCaptureResult | null>(null)
+  const editingScreenshot = ref<ScreenshotCaptureResult | null>(null)
   const capturingScreenshot = ref(false)
   const screenshotHideWindow = ref(true)
   const replyingTo = ref<ChatMessage | null>(null)
+  const profileDialogTarget = ref<'self' | string | null>(null)
   const webdropStatus = ref<WebDropStatus>({
     running: false,
     url: null,
@@ -578,6 +584,22 @@ export const useAppStore = defineStore('app', () => {
     profile.value = await ipcUpdateNickname(nickname.trim())
   }
 
+  async function updatePresence(presence: UserPresence, statusText: string) {
+    profile.value = await ipcUpdatePresence(presence, statusText.trim())
+  }
+
+  function openSelfProfile() {
+    profileDialogTarget.value = 'self'
+  }
+
+  function openPeerProfile(peerId: string) {
+    profileDialogTarget.value = peerId
+  }
+
+  function closeProfileDialog() {
+    profileDialogTarget.value = null
+  }
+
   async function startPair(peer: PeerInfo) {
     try {
       const challenge = await ipcRequestPair(peer)
@@ -674,11 +696,40 @@ export const useAppStore = defineStore('app', () => {
         return
       }
       stagedScreenshot.value = result
+      editingScreenshot.value = result
       imagePreviews.value[result.path] = result.preview_data_url
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'error')
     } finally {
       capturingScreenshot.value = false
+    }
+  }
+
+  function openScreenshotEditor(shot?: ScreenshotCaptureResult) {
+    const target = shot ?? stagedScreenshot.value
+    if (target) {
+      editingScreenshot.value = target
+    }
+  }
+
+  function closeScreenshotEditor() {
+    editingScreenshot.value = null
+  }
+
+  async function sendEditedScreenshot(blob: Blob, fileName: string, previewDataUrl: string) {
+    const peer = selectedPeer.value
+    if (!peer) return
+    editingScreenshot.value = null
+    stagedScreenshot.value = null
+    const file = new File([blob], fileName, { type: 'image/png' })
+    await sendClipboardImage(file)
+    // Cache preview data URL so it shows cleanly without object URL flicker
+    const list = messagesByPeer.value[peer.endpoint_id]
+    if (list && list.length > 0) {
+      const last = list[list.length - 1]
+      if (last?.attachment) {
+        last.attachment.preview_url = previewDataUrl
+      }
     }
   }
 
@@ -1089,9 +1140,11 @@ export const useAppStore = defineStore('app', () => {
     nudgeCooldownByPeer,
     toastMessage,
     stagedScreenshot,
+    editingScreenshot,
     capturingScreenshot,
     screenshotHideWindow,
     replyingTo,
+    profileDialogTarget,
     activeTransferCount,
     webdropStatus,
     localIps,
@@ -1108,6 +1161,10 @@ export const useAppStore = defineStore('app', () => {
     refreshPeers,
     selectPeer,
     updateNickname,
+    updatePresence,
+    openSelfProfile,
+    openPeerProfile,
+    closeProfileDialog,
     startPair,
     confirmPair,
     unpairPeer,
@@ -1116,6 +1173,9 @@ export const useAppStore = defineStore('app', () => {
     sendNudge,
     testWindowShake,
     captureScreenshot,
+    openScreenshotEditor,
+    closeScreenshotEditor,
+    sendEditedScreenshot,
     sendStagedScreenshot,
     discardStagedScreenshot,
     loadImagePreview,

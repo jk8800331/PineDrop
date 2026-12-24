@@ -1,5 +1,7 @@
 export type DeviceOs = 'windows' | 'macos' | 'linux' | 'unknown'
 
+export type UserPresence = 'online' | 'busy' | 'away' | 'invisible'
+
 export type TrustState =
   | 'discovered'
   | 'pendingoutgoing'
@@ -21,6 +23,8 @@ export interface LocalProfile {
   os: DeviceOs
   fingerprint: string
   download_dir: string
+  presence: UserPresence
+  status_text: string
 }
 
 export interface PeerInfo {
@@ -33,6 +37,8 @@ export interface PeerInfo {
   auto_accept_files: boolean
   last_seen_ms: number
   fingerprint: string
+  presence: UserPresence
+  status_text: string
 }
 
 export interface PairingChallenge {

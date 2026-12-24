@@ -204,6 +204,40 @@ async fn real_iroh_pair_chat_and_file_transfer_loopback() {
         "immediate second nudge should be rate-limited"
     );
 
+    // 7. Presence update propagation (Busy with status text -> Invisible).
+    alice
+        .update_presence(lan_im_core::UserPresence::Busy, "专注开发中".into())
+        .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::PeerUpdated(peer)) = bob_rx.recv().await {
+                if peer.endpoint_id == alice_id
+                    && peer.presence == lan_im_core::UserPresence::Busy
+                    && peer.status_text == "专注开发中"
+                {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("bob should receive alice busy presence update");
+
+    alice
+        .update_presence(lan_im_core::UserPresence::Invisible, String::new())
+        .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(CoreEvent::PeerOffline { endpoint_id }) = bob_rx.recv().await {
+                if endpoint_id == alice_id {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("bob should see alice go offline when invisible");
+
     alice.shutdown().await;
     bob.shutdown().await;
     let _ = tokio::fs::remove_dir_all(&base).await;
