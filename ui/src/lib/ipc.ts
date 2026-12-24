@@ -228,6 +228,18 @@ export async function ipcSendFiles(
   return invoke<TransferProgressPayload>('send_files', { peerId, paths })
 }
 
+export async function ipcSendClipboardImage(
+  peerId: string,
+  fileName: string,
+  bytes: Uint8Array,
+): Promise<TransferProgressPayload> {
+  return invoke<TransferProgressPayload>('send_clipboard_image', {
+    peerId,
+    fileName,
+    bytes: Array.from(bytes),
+  })
+}
+
 export async function ipcAcceptTransfer(taskId: string): Promise<void> {
   if (isTauriRuntime()) {
     await invoke('accept_transfer', { taskId })

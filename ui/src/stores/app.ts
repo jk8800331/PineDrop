@@ -15,6 +15,7 @@ import {
   ipcRejectTransfer,
   ipcRequestPair,
   ipcRespondPair,
+  ipcSendClipboardImage,
   ipcSendFiles,
   ipcSendTestNotification,
   ipcSendText,
@@ -338,7 +339,46 @@ export const useAppStore = defineStore('app', () => {
     transferDrawerOpen.value = true
   }
 
-  function queueFileTransfer(files: Array<{ name: string; size: number }>) {
+  async function sendClipboardImage(file: File) {
+    const peer = selectedPeer.value
+    if (!peer) return
+    const ext = file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    const fileName = file.name && file.name !== 'image.png' ? file.name : `screenshot-${ts}.${ext}`
+    const previewUrl = URL.createObjectURL(file)
+
+    if (inTauri.value) {
+      const buf = new Uint8Array(await file.arrayBuffer())
+      const initial = await ipcSendClipboardImage(peer.endpoint_id, fileName, buf)
+      handleTransferProgress(initial)
+      transferDrawerOpen.value = true
+      if (!messagesByPeer.value[peer.endpoint_id]) {
+        messagesByPeer.value[peer.endpoint_id] = []
+      }
+      messagesByPeer.value[peer.endpoint_id].push({
+        msg_id: `img-msg-${initial.task_id}`,
+        peer_id: peer.endpoint_id,
+        incoming: false,
+        text: `发送截图：${fileName}`,
+        ts_ms: Date.now(),
+        status: 'delivered',
+        attachment: {
+          task_id: initial.task_id,
+          name: fileName,
+          size: file.size,
+          item_count: 1,
+          preview_url: previewUrl,
+        },
+      })
+    } else {
+      queueFileTransfer([{ name: fileName, size: file.size }], previewUrl)
+    }
+  }
+
+  function queueFileTransfer(
+    files: Array<{ name: string; size: number }>,
+    previewUrl?: string,
+  ) {
     const peer = selectedPeer.value
     if (!peer || files.length === 0) return
     const total = files.reduce((sum, f) => sum + Math.max(f.size, 1), 0)
@@ -377,6 +417,7 @@ export const useAppStore = defineStore('app', () => {
         name: label,
         size: total,
         item_count: files.length,
+        preview_url: previewUrl,
       },
     })
 
@@ -501,6 +542,7 @@ export const useAppStore = defineStore('app', () => {
     pickAndSendFilesNative,
     pickAndSendFolderNative,
     sendFilePathsNative,
+    sendClipboardImage,
     queueFileTransfer,
     acceptTransfer,
     rejectTransfer,

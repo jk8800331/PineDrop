@@ -58,6 +58,7 @@ export interface ChatMessage {
     name: string
     size: number
     item_count: number
+    preview_url?: string
   }
 }
 
