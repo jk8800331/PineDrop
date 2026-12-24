@@ -17,8 +17,11 @@ Cargo.lock
 *.db-wal
 *.part
 
-# OS / Editor
+# OS / Editor / Local tool state
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+.mimosa/
+.v2c/
+.video_agent/

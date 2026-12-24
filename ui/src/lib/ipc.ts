@@ -13,7 +13,7 @@ export async function ipcGetProfile(): Promise<LocalProfile> {
     nickname: '设计部-Win工作站',
     os: 'windows',
     fingerprint: 'A84F-21C9',
-    download_dir: 'D:\\Downloads\\PigeonLAN',
+    download_dir: 'D:\\Downloads\\PineDrop',
   }
 }
 

@@ -39,7 +39,7 @@ function osLabel(os: PeerInfo['os']) {
           <Radio class="h-4 w-4" />
         </div>
         <div class="leading-tight">
-          <div class="text-sm font-semibold tracking-tight text-foreground">飞传 PigeonLAN</div>
+          <div class="text-sm font-semibold tracking-tight text-foreground">PineDrop</div>
           <div class="flex items-center gap-1 text-[11px] text-muted">
             <Wifi class="h-3 w-3 text-accent" />
             <span>仅局域网直连</span>

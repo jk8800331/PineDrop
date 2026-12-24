@@ -51,7 +51,7 @@ pub struct CoreEngine {
 impl CoreEngine {
     pub async fn init(config: AppConfig) -> Result<Self> {
         let data_dir = AppConfig::data_dir();
-        let db_path = data_dir.join("pigeon_lan.db");
+        let db_path = data_dir.join("pinedrop.db");
         let store = LocalStore::open(&db_path).await?;
 
         let endpoint_id = load_or_create_node_id(&data_dir).await?;

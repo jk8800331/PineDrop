@@ -27,7 +27,7 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn default_download_dir() -> PathBuf {
-        if let Some(dirs) = ProjectDirs::from("com", "lan-im", "PigeonLAN") {
+        if let Some(dirs) = ProjectDirs::from("com", "huisongyun", "PineDrop") {
             return dirs
                 .data_local_dir()
                 .parent()
@@ -38,7 +38,7 @@ impl AppConfig {
     }
 
     pub fn data_dir() -> PathBuf {
-        ProjectDirs::from("com", "lan-im", "PigeonLAN")
+        ProjectDirs::from("com", "huisongyun", "PineDrop")
             .map(|d| d.data_local_dir().to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".lan-im-data"))
     }

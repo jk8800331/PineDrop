@@ -136,5 +136,5 @@ pub fn run() {
             subscribe_transfer_progress,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running PigeonLAN desktop app");
+        .expect("error while running PineDrop desktop app");
 }
