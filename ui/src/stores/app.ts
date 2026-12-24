@@ -3,21 +3,25 @@ import { computed, ref } from 'vue'
 import {
   ipcAcceptTransfer,
   ipcCancelTransfer,
+  ipcChangeDownloadDir,
   ipcGetProfile,
   ipcListMessages,
   ipcListPeers,
   ipcOpenDownloadDir,
+  ipcPickDownloadDir,
   ipcPickFiles,
   ipcRejectTransfer,
   ipcRequestPair,
   ipcRespondPair,
   ipcSendFiles,
   ipcSendText,
+  ipcSetAutoAcceptFromTrusted,
   ipcSubscribeCoreEvents,
   ipcSubscribeTransferProgress,
   ipcUpdateNickname,
   isTauriRuntime,
   type CoreEvent,
+  type DownloadDirChangeResult,
   type TransferProgressPayload,
 } from '@/lib/ipc'
 import type {
@@ -389,6 +393,24 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  async function pickDownloadDir(): Promise<string | null> {
+    return ipcPickDownloadDir()
+  }
+
+  async function changeDownloadDir(
+    newDir: string,
+    migrateExisting: boolean,
+  ): Promise<DownloadDirChangeResult> {
+    const res = await ipcChangeDownloadDir(newDir.trim(), migrateExisting)
+    profile.value = { ...profile.value, download_dir: res.download_dir }
+    return res
+  }
+
+  async function setAutoAccept(enabled: boolean) {
+    autoAcceptFromTrusted.value = enabled
+    await ipcSetAutoAcceptFromTrusted(enabled)
+  }
+
   async function openDownloadDir() {
     await ipcOpenDownloadDir()
   }
@@ -433,6 +455,9 @@ export const useAppStore = defineStore('app', () => {
     acceptTransfer,
     rejectTransfer,
     cancelTransfer,
+    pickDownloadDir,
+    changeDownloadDir,
+    setAutoAccept,
     openDownloadDir,
     clearCompletedTransfers,
   }

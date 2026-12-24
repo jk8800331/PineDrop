@@ -5,7 +5,7 @@ use lan_im_core::{
     engine::{CoreEngine, CoreEvent, TransferProgress},
     pairing::PairingChallenge,
     store::StoredMessage,
-    LocalProfile, PeerInfo,
+    DownloadDirChangeResult, LocalProfile, PeerInfo,
 };
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -145,6 +145,45 @@ async fn cancel_transfer(state: State<'_, AppState>, task_id: String) -> Result<
 }
 
 #[tauri::command]
+async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .and_then(|p| p.into_path().ok())
+            .map(|pb| pb.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked)
+}
+
+#[tauri::command]
+async fn change_download_dir(
+    state: State<'_, AppState>,
+    new_dir: String,
+    migrate_existing: bool,
+) -> Result<DownloadDirChangeResult, String> {
+    state
+        .engine
+        .change_download_dir(PathBuf::from(new_dir), migrate_existing)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_auto_accept_from_trusted(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_auto_accept_from_trusted(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn open_download_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.engine.get_profile().await.download_dir;
     let _ = tokio::fs::create_dir_all(&dir).await;
@@ -215,6 +254,9 @@ pub fn run() {
             accept_transfer,
             reject_transfer,
             cancel_transfer,
+            pick_download_dir,
+            change_download_dir,
+            set_auto_accept_from_trusted,
             open_download_dir,
             subscribe_transfer_progress,
         ])

@@ -239,6 +239,44 @@ export async function ipcCancelTransfer(taskId: string): Promise<void> {
   }
 }
 
+export interface DownloadDirChangeResult {
+  download_dir: string
+  migrated_files: number
+  migrated_bytes: number
+  skipped_files: number
+}
+
+export async function ipcPickDownloadDir(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_download_dir')
+  }
+  return null
+}
+
+export async function ipcChangeDownloadDir(
+  newDir: string,
+  migrateExisting: boolean,
+): Promise<DownloadDirChangeResult> {
+  if (isTauriRuntime()) {
+    return invoke<DownloadDirChangeResult>('change_download_dir', {
+      newDir,
+      migrateExisting,
+    })
+  }
+  return {
+    download_dir: newDir,
+    migrated_files: migrateExisting ? 1 : 0,
+    migrated_bytes: migrateExisting ? 48 * 1024 * 1024 : 0,
+    skipped_files: 0,
+  }
+}
+
+export async function ipcSetAutoAcceptFromTrusted(enabled: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('set_auto_accept_from_trusted', { enabled })
+  }
+}
+
 export async function ipcOpenDownloadDir(): Promise<void> {
   if (isTauriRuntime()) {
     await invoke('open_download_dir')
