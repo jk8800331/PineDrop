@@ -1,0 +1,167 @@
+import { invoke } from '@tauri-apps/api/core'
+import type { ChatMessage, LocalProfile, PairingChallenge, PeerInfo } from './types'
+
+export const isTauriRuntime = (): boolean =>
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+export async function ipcGetProfile(): Promise<LocalProfile> {
+  if (isTauriRuntime()) {
+    return invoke<LocalProfile>('get_profile')
+  }
+  return {
+    endpoint_id: 'lan-local-demo-8f31',
+    nickname: '设计部-Win工作站',
+    os: 'windows',
+    fingerprint: 'A84F-21C9',
+    download_dir: 'D:\\Downloads\\PigeonLAN',
+  }
+}
+
+export async function ipcUpdateNickname(nickname: string): Promise<LocalProfile> {
+  if (isTauriRuntime()) {
+    return invoke<LocalProfile>('update_nickname', { nickname })
+  }
+  const base = await ipcGetProfile()
+  return { ...base, nickname }
+}
+
+export async function ipcListPeers(): Promise<PeerInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<PeerInfo[]>('list_peers')
+  }
+  const now = Date.now()
+  return [
+    {
+      endpoint_id: 'peer-mac-studio',
+      nickname: '林工的 MacBook Pro',
+      os: 'macos',
+      ip_hint: '192.168.1.24',
+      online: true,
+      trust_state: 'trusted',
+      auto_accept_files: true,
+      last_seen_ms: now - 4_000,
+      fingerprint: '4C91-E7B2',
+    },
+    {
+      endpoint_id: 'peer-win-laptop',
+      nickname: '产品组-ThinkPad',
+      os: 'windows',
+      ip_hint: '192.168.1.38',
+      online: true,
+      trust_state: 'trusted',
+      auto_accept_files: false,
+      last_seen_ms: now - 15_000,
+      fingerprint: '9F02-64D1',
+    },
+    {
+      endpoint_id: 'peer-mac-mini',
+      nickname: 'Mac mini 剪辑机',
+      os: 'macos',
+      ip_hint: '192.168.1.51',
+      online: true,
+      trust_state: 'discovered',
+      auto_accept_files: false,
+      last_seen_ms: now - 2_000,
+      fingerprint: '7B3A-118E',
+    },
+    {
+      endpoint_id: 'peer-win-test',
+      nickname: '测试机-Win11',
+      os: 'windows',
+      ip_hint: '192.168.1.72',
+      online: false,
+      trust_state: 'trusted',
+      auto_accept_files: false,
+      last_seen_ms: now - 3600_000,
+      fingerprint: '2D66-C095',
+    },
+  ]
+}
+
+export async function ipcRequestPair(peer: PeerInfo): Promise<PairingChallenge> {
+  if (isTauriRuntime()) {
+    return invoke<PairingChallenge>('request_pair', { peerId: peer.endpoint_id })
+  }
+  const digits = Array.from(peer.endpoint_id)
+    .reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) % 1_000_000, 123456)
+    .toString()
+    .padStart(6, '0')
+  return {
+    peer_id: peer.endpoint_id,
+    nickname: peer.nickname,
+    sas_code: digits,
+    incoming: false,
+    created_at_ms: Date.now(),
+  }
+}
+
+export async function ipcRespondPair(peerId: string, accept: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('respond_pair', { peerId, accept })
+  }
+}
+
+export async function ipcListMessages(peerId: string): Promise<ChatMessage[]> {
+  if (isTauriRuntime()) {
+    return invoke<ChatMessage[]>('list_messages', { peerId })
+  }
+  const now = Date.now()
+  if (peerId === 'peer-mac-studio') {
+    return [
+      {
+        msg_id: 'm1',
+        peer_id: peerId,
+        incoming: true,
+        text: '刚导出了最新版 UI 规范和图标包，局域网直连发你。',
+        ts_ms: now - 600_000,
+        status: 'read',
+      },
+      {
+        msg_id: 'm2',
+        peer_id: peerId,
+        incoming: true,
+        text: '已发起文件传输：design-tokens-v3.zip',
+        ts_ms: now - 580_000,
+        status: 'read',
+        attachment: {
+          task_id: 'task-demo-1',
+          name: 'design-tokens-v3.zip',
+          size: 48 * 1024 * 1024,
+          item_count: 1,
+        },
+      },
+      {
+        msg_id: 'm3',
+        peer_id: peerId,
+        incoming: false,
+        text: '收到，速度跑满千兆了，比网盘快太多 👍',
+        ts_ms: now - 520_000,
+        status: 'read',
+      },
+    ]
+  }
+  return [
+    {
+      msg_id: `intro-${peerId}`,
+      peer_id: peerId,
+      incoming: true,
+      text: '已处于同一局域网，点击发送消息或直接把文件/文件夹拖进窗口即可直连传输。',
+      ts_ms: now - 120_000,
+      status: 'delivered',
+    },
+  ]
+}
+
+export async function ipcSendText(peerId: string, text: string): Promise<ChatMessage> {
+  if (isTauriRuntime()) {
+    return invoke<ChatMessage>('send_text', { peerId, text })
+  }
+  return {
+    msg_id: `msg-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+    peer_id: peerId,
+    incoming: false,
+    text,
+    ts_ms: Date.now(),
+    status: 'delivered',
+  }
+}

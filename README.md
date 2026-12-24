@@ -1,0 +1,65 @@
+# 飞传 PigeonLAN
+
+面向 **Windows & macOS** 的开源局域网即时聊天与高速文件传输工具（类飞鸽传书体验）。
+
+- **局域网 P2P 直连优先**：零后台、零登录，打开即发现同局域网设备
+- **本地安全配对**：6 位 SAS 安全校验码核对后写入本地信任列表，防陌生人误传
+- **现代 Rust + Vue 3 架构**：`Tauri v2` + `Vue 3` + `TypeScript` + `Tailwind CSS v4` + `Rust Core`（`iroh` / `tokio` / `blake3` / `sqlx`）
+- **预留服务器中转接口**：当前默认 `LanOnly`（纯局域网），底层已预留 `RelayConfig` 方便后续接入自建 `iroh-relay`
+
+## 目录结构
+
+```text
+├── Cargo.toml                  # Rust Workspace
+├── crates/
+│   ├── proto/                  # 共享二进制协议帧与安全校验工具
+│   ├── core/                   # 无 UI 核心引擎（网络、配对、传输、SQLite）
+│   └── desktop/                # Tauri v2 桌面壳层与 IPC 桥接
+├── ui/                         # Vue 3 + TS + Pinia + Tailwind + shadcn-vue 风格组件
+├── docs/architecture.md        # 详细架构设计文档
+└── .github/workflows/ci.yml    # GitHub Actions CI（UI + Win/macOS Rust 检查）
+```
+
+## 快速开始
+
+### 1. 前端界面预览（仅需 Node.js & pnpm）
+
+```bash
+cd ui
+pnpm install
+pnpm dev
+```
+
+在浏览器打开 `http://localhost:5173` 即可预览完整三栏桌面界面（内置局域网设备发现、6 位校验码配对和 100ms 节流文件传输模拟）。
+
+### 2. 完整桌面端编译（需要 Rust & Tauri 环境）
+
+- **Windows**：安装 [Rust (`rustup`)](https://rustup.rs/) 与 Visual Studio Build Tools（勾选 “Desktop development with C++”），WebView2 在 Win10/11 上默认已安装。
+- **macOS**：安装 Rust 与 Xcode Command Line Tools（`xcode-select --install`）。
+
+```bash
+# 校验 Rust 工作区
+cargo check --workspace
+
+# 启动 Tauri v2 桌面端（开发模式）
+cd crates/desktop
+cargo install tauri-cli --version "^2" --locked
+cargo tauri dev
+```
+
+## 开源路线图
+
+- [x] 架构设计与 Cargo Workspace 分层骨架
+- [x] Vue 3 + Tailwind v4 三栏桌面 UI（配对弹窗、拖拽发送遮罩、传输队列、设置与暗黑模式）
+- [ ] 接入 `iroh` + mDNS 真实局域网自动发现与 QUIC 收发
+- [ ] 大文件/文件夹 `.part` 断点续传与 BLAKE3 完整性校验
+- [ ] 系统托盘、原生通知、macOS 本地网络权限与签名打包
+- [ ] 可选：启用预留的 `iroh-relay` 跨网段中转模式
+
+## 参与贡献
+
+欢迎提交 Issue 和 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 许可证
+
+基于 [MIT License](LICENSE) 开源。

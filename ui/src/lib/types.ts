@@ -1,0 +1,87 @@
+export type DeviceOs = 'windows' | 'macos' | 'linux' | 'unknown'
+
+export type TrustState =
+  | 'discovered'
+  | 'pendingoutgoing'
+  | 'pendingincoming'
+  | 'trusted'
+  | 'blocked'
+
+export type RelayModeConfig = 'lan_only' | 'hybrid' | 'relay_only'
+
+export interface RelayConfig {
+  mode: RelayModeConfig
+  relay_urls: string[]
+  auth_token: string | null
+}
+
+export interface LocalProfile {
+  endpoint_id: string
+  nickname: string
+  os: DeviceOs
+  fingerprint: string
+  download_dir: string
+}
+
+export interface PeerInfo {
+  endpoint_id: string
+  nickname: string
+  os: DeviceOs
+  ip_hint: string | null
+  online: boolean
+  trust_state: TrustState
+  auto_accept_files: boolean
+  last_seen_ms: number
+  fingerprint: string
+}
+
+export interface PairingChallenge {
+  peer_id: string
+  nickname: string
+  sas_code: string
+  incoming: boolean
+  created_at_ms: number
+}
+
+export type AckStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed'
+
+export interface ChatMessage {
+  msg_id: string
+  peer_id: string
+  incoming: boolean
+  text: string
+  ts_ms: number
+  status: AckStatus
+  reply_to?: string | null
+  attachment?: {
+    task_id: string
+    name: string
+    size: number
+    item_count: number
+  }
+}
+
+export type TransferStatus =
+  | 'offered'
+  | 'pending'
+  | 'transferring'
+  | 'paused'
+  | 'verifying'
+  | 'completed'
+  | 'rejected'
+  | 'cancelled'
+  | 'failed'
+
+export interface TransferTask {
+  task_id: string
+  peer_id: string
+  peer_name: string
+  direction: 'send' | 'receive'
+  file_name: string
+  item_count: number
+  bytes_done: number
+  total_bytes: number
+  speed_bps: number
+  status: TransferStatus
+  created_at_ms: number
+}

@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Node / UI
+/ui/node_modules
+/ui/dist
+/ui/.vite
+
+# Tauri
+/crates/desktop/target
+/crates/desktop/gen
+
+# SQLite / local runtime data
+*.db
+*.db-shm
+*.db-wal
+*.part
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

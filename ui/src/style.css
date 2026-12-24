@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+@theme {
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-muted: var(--surface-muted);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --font-sans: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", ui-sans-serif, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", "SF Mono", "Menlo", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --canvas: #f3f5f3;
+  --surface: #ffffff;
+  --surface-elevated: #fcfdfb;
+  --surface-muted: #ebefec;
+  --border: #dfe5e1;
+  --border-strong: #c9d2cc;
+  --foreground: #171c1a;
+  --muted: #5a6560;
+  --muted-foreground: #7a8680;
+  --accent: #0f766e;
+  --accent-hover: #0d665f;
+  --accent-soft: #e2f2f0;
+  --accent-foreground: #ffffff;
+  --warning: #b45309;
+  --warning-soft: #fef3e2;
+  --danger: #be123c;
+  --danger-soft: #fce8ee;
+}
+
+.dark {
+  color-scheme: dark;
+  --canvas: #0f1312;
+  --surface: #161b19;
+  --surface-elevated: #1c2220;
+  --surface-muted: #1f2624;
+  --border: #262f2c;
+  --border-strong: #35413d;
+  --foreground: #edf2ef;
+  --muted: #98a6a0;
+  --muted-foreground: #6e7d77;
+  --accent: #2dd4bf;
+  --accent-hover: #5eead4;
+  --accent-soft: #13312e;
+  --accent-foreground: #091816;
+  --warning: #f59e0b;
+  --warning-soft: #2e2412;
+  --danger: #fb7185;
+  --danger-soft: #31171f;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background-color: var(--canvas);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+}
+
+/* Subtle custom scrollbars for desktop feel */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--border-strong) 70%, transparent);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
