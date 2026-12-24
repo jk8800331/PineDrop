@@ -20,9 +20,19 @@ pub struct AppConfig {
     pub nickname: String,
     pub download_dir: PathBuf,
     pub auto_accept_from_trusted: bool,
+    pub notify_enabled: bool,
+    pub sound_enabled: bool,
     /// Reserved for future self-hosted `iroh-relay` integration.
     /// Defaults to `RelayModeConfig::LanOnly` (no relay traffic).
     pub relay: RelayConfig,
+}
+
+/// UI-facing user preferences persisted in SQLite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserPreferences {
+    pub auto_accept_from_trusted: bool,
+    pub notify_enabled: bool,
+    pub sound_enabled: bool,
 }
 
 impl AppConfig {
@@ -58,6 +68,8 @@ impl Default for AppConfig {
             nickname: current_device_name(),
             download_dir: Self::default_download_dir(),
             auto_accept_from_trusted: false,
+            notify_enabled: true,
+            sound_enabled: true,
             relay: RelayConfig {
                 mode: RelayModeConfig::LanOnly,
                 relay_urls: Vec::new(),

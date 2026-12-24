@@ -5,10 +5,11 @@ use lan_im_core::{
     engine::{CoreEngine, CoreEvent, TransferProgress},
     pairing::PairingChallenge,
     store::StoredMessage,
-    DownloadDirChangeResult, LocalProfile, PeerInfo,
+    DownloadDirChangeResult, LocalProfile, PeerInfo, UserPreferences,
 };
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
@@ -184,6 +185,33 @@ async fn set_auto_accept_from_trusted(
 }
 
 #[tauri::command]
+async fn get_preferences(state: State<'_, AppState>) -> Result<UserPreferences, String> {
+    Ok(state.engine.get_preferences().await)
+}
+
+#[tauri::command]
+async fn set_preferences(
+    state: State<'_, AppState>,
+    prefs: UserPreferences,
+) -> Result<UserPreferences, String> {
+    state
+        .engine
+        .set_preferences(prefs)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_test_notification(app: AppHandle) -> Result<(), String> {
+    app.notification()
+        .builder()
+        .title("PineDrop")
+        .body("系统通知与提示音已就绪，收到消息或文件时会在此提醒。")
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn open_download_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.engine.get_profile().await.download_dir;
     let _ = tokio::fs::create_dir_all(&dir).await;
@@ -211,12 +239,76 @@ async fn subscribe_transfer_progress(
     Ok(())
 }
 
+fn format_bytes_short(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+fn maybe_notify(app: &AppHandle, title: &str, body: &str, always: bool) {
+    let focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if !always && focused {
+        return;
+    }
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
 fn spawn_event_bridge(app: AppHandle, engine: CoreEngine) {
     let mut rx = engine.subscribe();
     tauri::async_runtime::spawn(async move {
         while let Ok(event) = rx.recv().await {
             if matches!(event, CoreEvent::TransferProgress(_)) {
                 continue;
+            }
+            if engine.notify_enabled().await {
+                match &event {
+                    CoreEvent::PairRequested(ch) => {
+                        let body =
+                            format!("「{}」请求与本机配对，校验码 {}", ch.nickname, ch.sas_code);
+                        maybe_notify(&app, "PineDrop · 配对请求", &body, true);
+                    }
+                    CoreEvent::MessageReceived(msg) => {
+                        let sender = engine.peer_nickname(&msg.peer_id).await;
+                        let body = truncate_preview(&msg.text, 64);
+                        maybe_notify(&app, &format!("PineDrop · {sender}"), &body, false);
+                    }
+                    CoreEvent::TransferOffered {
+                        peer_name,
+                        file_name,
+                        total_bytes,
+                        ..
+                    } => {
+                        let body = format!(
+                            "「{peer_name}」发来 {file_name}（{}）",
+                            format_bytes_short(*total_bytes)
+                        );
+                        maybe_notify(&app, "PineDrop · 收到文件", &body, true);
+                    }
+                    _ => {}
+                }
             }
             let _ = app.emit("core-event", &event);
         }
@@ -257,6 +349,9 @@ pub fn run() {
             pick_download_dir,
             change_download_dir,
             set_auto_accept_from_trusted,
+            get_preferences,
+            set_preferences,
+            send_test_notification,
             open_download_dir,
             subscribe_transfer_progress,
         ])

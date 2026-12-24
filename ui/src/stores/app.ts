@@ -4,6 +4,7 @@ import {
   ipcAcceptTransfer,
   ipcCancelTransfer,
   ipcChangeDownloadDir,
+  ipcGetPreferences,
   ipcGetProfile,
   ipcListMessages,
   ipcListPeers,
@@ -14,8 +15,10 @@ import {
   ipcRequestPair,
   ipcRespondPair,
   ipcSendFiles,
+  ipcSendTestNotification,
   ipcSendText,
   ipcSetAutoAcceptFromTrusted,
+  ipcSetPreferences,
   ipcSubscribeCoreEvents,
   ipcSubscribeTransferProgress,
   ipcUpdateNickname,
@@ -23,7 +26,14 @@ import {
   type CoreEvent,
   type DownloadDirChangeResult,
   type TransferProgressPayload,
+  type UserPreferences,
 } from '@/lib/ipc'
+import {
+  playMessageSound,
+  playPairSound,
+  playTransferCompleteSound,
+  playTransferOfferSound,
+} from '@/lib/sound'
 import type {
   ChatMessage,
   LocalProfile,
@@ -51,6 +61,8 @@ export const useAppStore = defineStore('app', () => {
   })
 
   const autoAcceptFromTrusted = ref(false)
+  const notifyEnabled = ref(true)
+  const soundEnabled = ref(true)
   const relayConfig = ref<RelayConfig>({
     mode: 'lan_only',
     relay_urls: [],
@@ -135,6 +147,7 @@ export const useAppStore = defineStore('app', () => {
       }
       case 'pair_requested':
         activeChallenge.value = event.payload
+        if (soundEnabled.value) playPairSound()
         break
       case 'pair_updated': {
         const peer = peers.value.find((p) => p.endpoint_id === event.payload.endpoint_id)
@@ -148,6 +161,7 @@ export const useAppStore = defineStore('app', () => {
         }
         if (!messagesByPeer.value[msg.peer_id].some((m) => m.msg_id === msg.msg_id)) {
           messagesByPeer.value[msg.peer_id].push(msg)
+          if (soundEnabled.value) playMessageSound()
         }
         break
       }
@@ -174,6 +188,7 @@ export const useAppStore = defineStore('app', () => {
             created_at_ms: Date.now(),
           })
           transferDrawerOpen.value = true
+          if (soundEnabled.value) playTransferOfferSound()
         }
         break
       }
@@ -183,10 +198,14 @@ export const useAppStore = defineStore('app', () => {
   function handleTransferProgress(p: TransferProgressPayload) {
     const existing = transfers.value.find((t) => t.task_id === p.task_id)
     if (existing) {
+      const justFinished = existing.status !== 'completed' && p.status === 'completed'
       existing.bytes_done = p.bytes_done
       existing.total_bytes = p.total_bytes
       existing.speed_bps = p.speed_bps
       existing.status = p.status
+      if (justFinished && soundEnabled.value) {
+        playTransferCompleteSound()
+      }
     } else {
       const peerName =
         peers.value.find((peer) => peer.endpoint_id === p.peer_id)?.nickname ?? '局域网设备'
@@ -209,6 +228,10 @@ export const useAppStore = defineStore('app', () => {
   async function init() {
     applyTheme(theme.value)
     profile.value = await ipcGetProfile()
+    const prefs = await ipcGetPreferences()
+    autoAcceptFromTrusted.value = prefs.auto_accept_from_trusted
+    notifyEnabled.value = prefs.notify_enabled
+    soundEnabled.value = prefs.sound_enabled
     peers.value = await ipcListPeers()
 
     if (!inTauri.value) {
@@ -363,6 +386,7 @@ export const useAppStore = defineStore('app', () => {
         if (target.bytes_done >= target.total_bytes) {
           target.status = 'completed'
           target.speed_bps = 0
+          if (soundEnabled.value) playTransferCompleteSound()
           window.clearInterval(timer)
         }
       }, 100)
@@ -411,6 +435,20 @@ export const useAppStore = defineStore('app', () => {
     await ipcSetAutoAcceptFromTrusted(enabled)
   }
 
+  async function savePreferences(prefs: UserPreferences) {
+    autoAcceptFromTrusted.value = prefs.auto_accept_from_trusted
+    notifyEnabled.value = prefs.notify_enabled
+    soundEnabled.value = prefs.sound_enabled
+    await ipcSetPreferences(prefs)
+  }
+
+  async function testNotificationAndSound() {
+    if (soundEnabled.value) {
+      playMessageSound()
+    }
+    await ipcSendTestNotification()
+  }
+
   async function openDownloadDir() {
     await ipcOpenDownloadDir()
   }
@@ -427,6 +465,8 @@ export const useAppStore = defineStore('app', () => {
     theme,
     profile,
     autoAcceptFromTrusted,
+    notifyEnabled,
+    soundEnabled,
     relayConfig,
     peers,
     searchQuery,
@@ -458,6 +498,8 @@ export const useAppStore = defineStore('app', () => {
     pickDownloadDir,
     changeDownloadDir,
     setAutoAccept,
+    savePreferences,
+    testNotificationAndSound,
     openDownloadDir,
     clearCompletedTransfers,
   }
