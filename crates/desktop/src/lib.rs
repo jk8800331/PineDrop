@@ -506,9 +506,11 @@ fn spawn_event_bridge(app: AppHandle, engine: CoreEngine) {
                         maybe_notify(&app, "PineDrop · 配对请求", &body, true);
                     }
                     CoreEvent::MessageReceived(msg) => {
-                        let sender = engine.peer_nickname(&msg.peer_id).await;
-                        let body = truncate_preview(&msg.text, 64);
-                        maybe_notify(&app, &format!("PineDrop · {sender}"), &body, false);
+                        if msg.incoming && !msg.text.starts_with("[[PINEDROP_FILE]]") {
+                            let sender = engine.peer_nickname(&msg.peer_id).await;
+                            let body = truncate_preview(&msg.text, 64);
+                            maybe_notify(&app, &format!("PineDrop · {sender}"), &body, false);
+                        }
                     }
                     CoreEvent::TransferOffered {
                         peer_name,

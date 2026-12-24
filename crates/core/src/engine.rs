@@ -637,6 +637,18 @@ impl CoreEngine {
                 };
                 self.transfers.write().await.insert(task_id.clone(), entry);
 
+                let file_msg = StoredMessage {
+                    msg_id: format!("file-{task_id}"),
+                    peer_id: remote_id.to_string(),
+                    incoming: true,
+                    text: encode_file_message(&task_id, &file_name, total_bytes, items.len()),
+                    ts_ms: now_ms,
+                    status: AckStatus::Delivered,
+                    reply_to: None,
+                };
+                let _ = self.store.save_message(&file_msg).await;
+                let _ = self.events.send(CoreEvent::MessageReceived(file_msg));
+
                 let _ = self.events.send(CoreEvent::TransferOffered {
                     task_id: task_id.clone(),
                     peer_id: remote_id.to_string(),
@@ -1427,6 +1439,20 @@ impl CoreEngine {
             .events
             .send(CoreEvent::TransferProgress(initial_progress.clone()));
 
+        let outgoing_file_msg = StoredMessage {
+            msg_id: format!("file-{task_id}"),
+            peer_id: peer_id.to_string(),
+            incoming: false,
+            text: encode_file_message(&task_id, &file_name, total_bytes, preliminary_items.len()),
+            ts_ms: now_epoch_ms(),
+            status: AckStatus::Delivered,
+            reply_to: None,
+        };
+        let _ = self.store.save_message(&outgoing_file_msg).await;
+        let _ = self
+            .events
+            .send(CoreEvent::MessageReceived(outgoing_file_msg));
+
         let mut items = Vec::with_capacity(expanded.len());
         let mut local_paths = Vec::with_capacity(expanded.len());
         for (path, rel_path, size) in expanded {
@@ -1608,6 +1634,16 @@ impl CoreEngine {
             .await;
         Ok(())
     }
+}
+
+fn encode_file_message(task_id: &str, name: &str, size: u64, item_count: usize) -> String {
+    let payload = serde_json::json!({
+        "task_id": task_id,
+        "name": name,
+        "size": size,
+        "item_count": item_count,
+    });
+    format!("[[PINEDROP_FILE]]{payload}")
 }
 
 fn transfer_label(items: &[FileOfferItem]) -> String {
