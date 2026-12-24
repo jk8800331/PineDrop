@@ -43,6 +43,10 @@ pub fn bind_discovery_socket() -> Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("failed to create UDP discovery socket")?;
     socket.set_reuse_address(true)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = socket.set_reuse_port(true);
+    }
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
 
