@@ -86,7 +86,7 @@ async fn subscribe_transfer_progress(
     on_progress: Channel<TransferProgress>,
 ) -> Result<(), String> {
     let mut rx = state.engine.subscribe();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         while let Ok(event) = rx.recv().await {
             if let CoreEvent::TransferProgress(progress) = event {
                 if on_progress.send(progress).is_err() {
@@ -100,7 +100,7 @@ async fn subscribe_transfer_progress(
 
 fn spawn_event_bridge(app: AppHandle, engine: CoreEngine) {
     let mut rx = engine.subscribe();
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         while let Ok(event) = rx.recv().await {
             let _ = app.emit("core-event", &event);
         }
