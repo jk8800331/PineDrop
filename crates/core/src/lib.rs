@@ -8,3 +8,4 @@ pub mod transfer;
 pub use config::{AppConfig, LocalProfile};
 pub use engine::{CoreEngine, CoreEvent, TransferProgress};
 pub use lan_im_proto::*;
+pub use transfer::DownloadDirChangeResult;

@@ -22,7 +22,10 @@ use crate::network::{
 };
 use crate::pairing::PairingChallenge;
 use crate::store::{LocalStore, StoredMessage};
-use crate::transfer::{hash_file_blake3, part_file_path, resolve_safe_target, total_offer_bytes};
+use crate::transfer::{
+    hash_file_blake3, migrate_download_dir, part_file_path, resolve_safe_target, total_offer_bytes,
+    DownloadDirChangeResult,
+};
 
 const PEER_OFFLINE_TIMEOUT_MS: i64 = 12_000;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
@@ -103,10 +106,16 @@ impl CoreEngine {
         let db_path = data_dir.join("pinedrop.db");
         let store = LocalStore::open(&db_path).await?;
 
-        // Restore persisted nickname if previously customized.
+        // Restore persisted nickname, download dir, and auto-accept flag if previously customized.
         if let Ok(Some(saved_nick)) = store.get_setting("nickname").await {
             if !saved_nick.trim().is_empty() {
                 config.nickname = saved_nick;
+            }
+        }
+        if let Ok(Some(saved_dir)) = store.get_setting("download_dir").await {
+            let trimmed = saved_dir.trim();
+            if !trimmed.is_empty() {
+                config.download_dir = PathBuf::from(trimmed);
             }
         }
         if let Ok(Some(saved_auto)) = store.get_setting("auto_accept_from_trusted").await {
@@ -751,6 +760,7 @@ impl CoreEngine {
         tokio::fs::rename(&part_path, &target).await?;
 
         if header.file_index as usize + 1 == entry.items.len() {
+            self.transfers.write().await.remove(&header.task_id);
             let _ = self
                 .events
                 .send(CoreEvent::TransferProgress(TransferProgress {
@@ -768,7 +778,7 @@ impl CoreEngine {
     }
 
     async fn emit_terminal_progress(&self, task_id: &str, status: TransferStatus) {
-        if let Some(entry) = self.transfers.read().await.get(task_id).cloned() {
+        if let Some(entry) = self.transfers.write().await.remove(task_id) {
             let _ = self
                 .events
                 .send(CoreEvent::TransferProgress(TransferProgress {
@@ -801,6 +811,57 @@ impl CoreEngine {
             let _ = self.store.set_setting("nickname", &trimmed).await;
         }
         p.clone()
+    }
+
+    pub async fn set_auto_accept_from_trusted(&self, enabled: bool) -> Result<()> {
+        self.config.write().await.auto_accept_from_trusted = enabled;
+        self.store
+            .set_setting(
+                "auto_accept_from_trusted",
+                if enabled { "true" } else { "false" },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn change_download_dir(
+        &self,
+        new_dir: PathBuf,
+        migrate_existing: bool,
+    ) -> Result<DownloadDirChangeResult> {
+        let old_dir = self.profile.read().await.download_dir.clone();
+        if new_dir.as_os_str().is_empty() {
+            anyhow::bail!("保存目录不能为空");
+        }
+
+        let result =
+            if migrate_existing {
+                let has_active_receive =
+                    self.transfers.read().await.values().any(|t| {
+                        t.direction == "receive" && !t.cancelled && !t.local_paths.is_empty()
+                    });
+                if has_active_receive {
+                    anyhow::bail!("当前有正在接收的传输任务，请等待完成后再迁移目录");
+                }
+                migrate_download_dir(&old_dir, &new_dir).await?
+            } else {
+                tokio::fs::create_dir_all(&new_dir)
+                    .await
+                    .with_context(|| format!("无法创建保存目录: {}", new_dir.display()))?;
+                DownloadDirChangeResult {
+                    download_dir: new_dir.clone(),
+                    migrated_files: 0,
+                    migrated_bytes: 0,
+                    skipped_files: 0,
+                }
+            };
+
+        self.profile.write().await.download_dir = result.download_dir.clone();
+        self.config.write().await.download_dir = result.download_dir.clone();
+        self.store
+            .set_setting("download_dir", &result.download_dir.to_string_lossy())
+            .await?;
+        Ok(result)
     }
 
     pub async fn list_peers(&self) -> Vec<PeerInfo> {
