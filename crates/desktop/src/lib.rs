@@ -124,6 +124,25 @@ async fn pick_folder_to_send(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn send_clipboard_image(
+    state: State<'_, AppState>,
+    peer_id: String,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<TransferProgress, String> {
+    let path = state
+        .engine
+        .save_clipboard_image(&file_name, &bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .engine
+        .send_files(&peer_id, vec![path])
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn send_files(
     state: State<'_, AppState>,
     peer_id: String,
@@ -431,6 +450,7 @@ pub fn run() {
             send_text,
             pick_files,
             pick_folder_to_send,
+            send_clipboard_image,
             send_files,
             accept_transfer,
             reject_transfer,

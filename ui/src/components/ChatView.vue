@@ -12,6 +12,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Unlink,
+  X,
 } from 'lucide-vue-next'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -25,6 +26,7 @@ const draft = ref('')
 const isDragging = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const messageListEl = ref<HTMLElement | null>(null)
+const previewImageUrl = ref<string | null>(null)
 let unlistenDrag: (() => void) | null = null
 
 onMounted(async () => {
@@ -69,6 +71,22 @@ function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     void handleSend()
+  }
+}
+
+function handlePaste(e: ClipboardEvent) {
+  if (!store.selectedPeer) return
+  const items = e.clipboardData?.items
+  if (!items) return
+  for (const item of Array.from(items)) {
+    if (item.type.startsWith('image/')) {
+      const file = item.getAsFile()
+      if (file) {
+        e.preventDefault()
+        void store.sendClipboardImage(file)
+      }
+      return
+    }
   }
 }
 
@@ -231,29 +249,43 @@ function onDragLeave(e: DragEvent) {
                 )
               "
             >
-              <div v-if="msg.attachment" class="flex items-center gap-2.5">
-                <div
-                  :class="
-                    cn(
-                      'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg',
-                      msg.incoming ? 'bg-accent-soft text-accent' : 'bg-white/15 text-accent-foreground',
-                    )
-                  "
+              <div v-if="msg.attachment" class="flex flex-col gap-2">
+                <button
+                  v-if="msg.attachment.preview_url"
+                  type="button"
+                  class="overflow-hidden rounded-lg border border-black/10 cursor-zoom-in"
+                  @click="previewImageUrl = msg.attachment.preview_url ?? null"
                 >
-                  <FolderOpen class="h-4 w-4" />
-                </div>
-                <div class="min-w-0">
-                  <div class="truncate text-xs font-medium">{{ msg.attachment.name }}</div>
+                  <img
+                    :src="msg.attachment.preview_url"
+                    :alt="msg.attachment.name"
+                    class="max-h-56 w-auto rounded-lg object-contain"
+                  />
+                </button>
+                <div class="flex items-center gap-2.5">
                   <div
                     :class="
                       cn(
-                        'mt-0.5 font-mono text-[11px] tabular-nums',
-                        msg.incoming ? 'text-muted' : 'text-accent-foreground/80',
+                        'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg',
+                        msg.incoming ? 'bg-accent-soft text-accent' : 'bg-white/15 text-accent-foreground',
                       )
                     "
                   >
-                    {{ formatBytes(msg.attachment.size) }}
-                    <span v-if="msg.attachment.item_count > 1"> · {{ msg.attachment.item_count }} 项</span>
+                    <FolderOpen class="h-4 w-4" />
+                  </div>
+                  <div class="min-w-0">
+                    <div class="truncate text-xs font-medium">{{ msg.attachment.name }}</div>
+                    <div
+                      :class="
+                        cn(
+                          'mt-0.5 font-mono text-[11px] tabular-nums',
+                          msg.incoming ? 'text-muted' : 'text-accent-foreground/80',
+                        )
+                      "
+                    >
+                      {{ formatBytes(msg.attachment.size) }}
+                      <span v-if="msg.attachment.item_count > 1"> · {{ msg.attachment.item_count }} 项</span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -277,9 +309,10 @@ function onDragLeave(e: DragEvent) {
           <textarea
             v-model="draft"
             rows="2"
-            placeholder="输入消息，Enter 发送，Shift + Enter 换行；也可直接拖入文件/文件夹…"
+            placeholder="输入消息，Enter 发送，支持 Ctrl+V 粘贴截图，或直接拖入文件/文件夹…"
             class="w-full resize-none bg-transparent px-1.5 py-0.5 text-[13.5px] text-foreground placeholder:text-muted-foreground focus:outline-none"
             @keydown="handleKeydown"
+            @paste="handlePaste"
           />
           <div class="mt-1 flex items-center justify-between">
             <div class="flex items-center gap-1">
@@ -319,6 +352,26 @@ function onDragLeave(e: DragEvent) {
         </div>
         <p class="mt-3 text-sm font-semibold text-foreground">松开立即发送给 {{ store.selectedPeer.nickname }}</p>
         <p class="mt-1 text-xs text-muted">支持大文件与多文件流式传输，内存占用恒定</p>
+      </div>
+
+      <!-- Image Lightbox Preview -->
+      <div
+        v-if="previewImageUrl"
+        class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-xs"
+        @click.self="previewImageUrl = null"
+      >
+        <button
+          type="button"
+          class="absolute top-4 right-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 cursor-pointer"
+          @click="previewImageUrl = null"
+        >
+          <X class="h-5 w-5" />
+        </button>
+        <img
+          :src="previewImageUrl"
+          alt="图片预览"
+          class="max-h-[88vh] max-w-[90vw] rounded-xl object-contain"
+        />
       </div>
     </template>
   </main>

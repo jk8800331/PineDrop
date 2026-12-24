@@ -101,8 +101,18 @@ pub struct CoreEngine {
 }
 
 impl CoreEngine {
-    pub async fn init(mut config: AppConfig) -> Result<Self> {
+    pub async fn init(config: AppConfig) -> Result<Self> {
         let data_dir = AppConfig::data_dir();
+        Self::init_with_options(config, data_dir, true).await
+    }
+
+    /// Initialize an engine with an explicit data directory and optional UDP auto-discovery.
+    /// Useful for isolated tests and headless embedding.
+    pub async fn init_with_options(
+        mut config: AppConfig,
+        data_dir: PathBuf,
+        enable_udp_discovery: bool,
+    ) -> Result<Self> {
         let db_path = data_dir.join("pinedrop.db");
         let store = LocalStore::open(&db_path).await?;
 
@@ -156,11 +166,49 @@ impl CoreEngine {
             events,
         };
 
-        engine.spawn_background_tasks();
+        engine.spawn_background_tasks(enable_udp_discovery);
         Ok(engine)
     }
 
-    fn spawn_background_tasks(&self) {
+    /// Expose the local bound QUIC listening port.
+    pub fn quic_port(&self) -> u16 {
+        self.node.quic_port
+    }
+
+    /// Register a peer's direct LAN address explicitly (used by loopback tests or manual connect).
+    pub async fn register_peer_addr(&self, peer_id: String, addr: SocketAddr, nickname: String) {
+        self.peer_addrs.write().await.insert(peer_id.clone(), addr);
+        let now_ms = now_epoch_ms();
+        let mut peers = self.peers.write().await;
+        let entry = peers.entry(peer_id.clone()).or_insert_with(|| PeerInfo {
+            endpoint_id: peer_id.clone(),
+            nickname: nickname.clone(),
+            os: current_os(),
+            ip_hint: Some(addr.ip().to_string()),
+            online: true,
+            trust_state: TrustState::Discovered,
+            auto_accept_files: false,
+            last_seen_ms: now_ms,
+            fingerprint: short_fingerprint(&peer_id),
+        });
+        entry.nickname = nickname;
+        entry.ip_hint = Some(addr.ip().to_string());
+        entry.online = true;
+        entry.last_seen_ms = now_ms;
+    }
+
+    /// Persist pasted clipboard image bytes into a temp cache folder so they can be
+    /// sent via the standard `send_files` BLAKE3 streaming pipeline.
+    pub async fn save_clipboard_image(&self, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let safe_name = lan_im_proto::sanitize_rel_path(file_name)?;
+        let cache_dir = AppConfig::data_dir().join("clipboard-outgoing");
+        tokio::fs::create_dir_all(&cache_dir).await?;
+        let target = cache_dir.join(safe_name);
+        tokio::fs::write(&target, bytes).await?;
+        Ok(target)
+    }
+
+    fn spawn_background_tasks(&self, enable_udp_discovery: bool) {
         // 1. Incoming `iroh` QUIC connections loop (`ALPN_CTRL` + `ALPN_FILE`).
         let accept_engine = self.clone();
         tokio::spawn(async move {
@@ -175,53 +223,55 @@ impl CoreEngine {
         });
 
         // 2. UDP LAN discovery beacon broadcaster + receiver + offline sweeper.
-        match bind_discovery_socket() {
-            Ok(sock) => {
-                let sock = Arc::new(sock);
+        if enable_udp_discovery {
+            match bind_discovery_socket() {
+                Ok(sock) => {
+                    let sock = Arc::new(sock);
 
-                let tx_sock = sock.clone();
-                let tx_engine = self.clone();
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(2));
-                    loop {
-                        interval.tick().await;
-                        let profile = tx_engine.profile.read().await.clone();
-                        let beacon = DiscoveryBeacon {
-                            magic: DISCOVERY_MAGIC.to_string(),
-                            endpoint_id: profile.endpoint_id,
-                            nickname: profile.nickname,
-                            os: profile.os,
-                            quic_port: tx_engine.node.quic_port,
-                            ts_ms: now_epoch_ms(),
-                        };
-                        send_beacon(&tx_sock, &beacon).await;
-                    }
-                });
+                    let tx_sock = sock.clone();
+                    let tx_engine = self.clone();
+                    tokio::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_secs(2));
+                        loop {
+                            interval.tick().await;
+                            let profile = tx_engine.profile.read().await.clone();
+                            let beacon = DiscoveryBeacon {
+                                magic: DISCOVERY_MAGIC.to_string(),
+                                endpoint_id: profile.endpoint_id,
+                                nickname: profile.nickname,
+                                os: profile.os,
+                                quic_port: tx_engine.node.quic_port,
+                                ts_ms: now_epoch_ms(),
+                            };
+                            send_beacon(&tx_sock, &beacon).await;
+                        }
+                    });
 
-                let rx_sock = sock;
-                let rx_engine = self.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    loop {
-                        match rx_sock.recv_from(&mut buf).await {
-                            Ok((len, from)) => {
-                                if let Some(discovered) = parse_beacon(&buf[..len], from) {
-                                    rx_engine.on_beacon_received(discovered).await;
+                    let rx_sock = sock;
+                    let rx_engine = self.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        loop {
+                            match rx_sock.recv_from(&mut buf).await {
+                                Ok((len, from)) => {
+                                    if let Some(discovered) = parse_beacon(&buf[..len], from) {
+                                        rx_engine.on_beacon_received(discovered).await;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::debug!(?err, "UDP discovery recv error");
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
                                 }
                             }
-                            Err(err) => {
-                                tracing::debug!(?err, "UDP discovery recv error");
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                            }
                         }
-                    }
-                });
-            }
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "could not bind UDP discovery socket; LAN auto-discovery disabled"
-                );
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "could not bind UDP discovery socket; LAN auto-discovery disabled"
+                    );
+                }
             }
         }
 
@@ -318,6 +368,8 @@ impl CoreEngine {
                 write_ctrl_frame(&mut send, &resp).await?;
             }
             let _ = send.finish();
+            // Keep the connection open briefly so the peer can drain the reply frame before close.
+            let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
         } else if alpn == ALPN_FILE {
             let (mut send, mut recv) = conn.accept_bi().await?;
             let header = read_file_header(&mut recv).await?;
@@ -325,6 +377,7 @@ impl CoreEngine {
                 .await?;
             let _ = send.write_all(b"OK").await;
             let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
         }
         Ok(())
     }
@@ -555,10 +608,13 @@ impl CoreEngine {
         let _ = send.finish();
 
         // Optional response frame (e.g., ChatAck).
-        match tokio::time::timeout(Duration::from_secs(5), read_ctrl_frame(&mut recv)).await {
-            Ok(Ok(resp)) => Ok(Some(resp)),
-            _ => Ok(None),
-        }
+        let res =
+            match tokio::time::timeout(Duration::from_secs(5), read_ctrl_frame(&mut recv)).await {
+                Ok(Ok(resp)) => Ok(Some(resp)),
+                _ => Ok(None),
+            };
+        conn.close(0u32.into(), b"done");
+        res
     }
 
     async fn stream_outgoing_transfer(
@@ -652,6 +708,7 @@ impl CoreEngine {
             let _ = send.finish();
             let mut ack = [0u8; 2];
             let _ = recv.read_exact(&mut ack).await;
+            conn.close(0u32.into(), b"done");
         }
 
         let _ = self
