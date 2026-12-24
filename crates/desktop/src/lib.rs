@@ -1,24 +1,31 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use lan_im_core::{
     config::AppConfig,
     engine::{CoreEngine, CoreEvent, TransferProgress},
     pairing::PairingChallenge,
     store::StoredMessage,
-    DownloadDirChangeResult, LocalProfile, PeerInfo, UserPreferences,
+    DownloadDirChangeResult, LocalProfile, PeerInfo, RelayConfig, UserPreferences, WebDropServer,
+    WebDropStatus,
 };
 use tauri::{
     ipc::Channel,
     menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+use tokio::sync::RwLock;
 
 struct AppState {
     engine: CoreEngine,
+    webdrop: WebDropServer,
+    webdrop_dir: Arc<RwLock<PathBuf>>,
+    tray: Arc<RwLock<Option<TrayIcon>>>,
 }
 
 #[tauri::command]
@@ -37,6 +44,24 @@ async fn update_nickname(
 #[tauri::command]
 async fn list_peers(state: State<'_, AppState>) -> Result<Vec<PeerInfo>, String> {
     Ok(state.engine.list_peers().await)
+}
+
+#[tauri::command]
+async fn get_direct_connect_uri(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.engine.direct_connect_uri().await)
+}
+
+#[tauri::command]
+async fn manual_connect(
+    state: State<'_, AppState>,
+    target: String,
+    nickname_hint: Option<String>,
+) -> Result<String, String> {
+    state
+        .engine
+        .manual_connect(&target, nickname_hint)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -77,6 +102,28 @@ async fn list_messages(
 }
 
 #[tauri::command]
+async fn search_messages(
+    state: State<'_, AppState>,
+    peer_id: String,
+    query: String,
+) -> Result<Vec<StoredMessage>, String> {
+    state
+        .engine
+        .search_messages(&peer_id, &query, 100)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_messages(state: State<'_, AppState>, peer_id: String) -> Result<u64, String> {
+    state
+        .engine
+        .clear_messages(&peer_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn send_text(
     state: State<'_, AppState>,
     peer_id: String,
@@ -87,6 +134,25 @@ async fn send_text(
         .send_text(&peer_id, text)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn broadcast_text(
+    state: State<'_, AppState>,
+    peer_ids: Vec<String>,
+    text: String,
+) -> Result<Vec<StoredMessage>, String> {
+    Ok(state.engine.broadcast_text(peer_ids, text).await)
+}
+
+#[tauri::command]
+async fn broadcast_files(
+    state: State<'_, AppState>,
+    peer_ids: Vec<String>,
+    paths: Vec<String>,
+) -> Result<Vec<TransferProgress>, String> {
+    let pbs = paths.into_iter().map(PathBuf::from).collect();
+    Ok(state.engine.broadcast_files(peer_ids, pbs).await)
 }
 
 #[tauri::command]
@@ -184,6 +250,38 @@ async fn cancel_transfer(state: State<'_, AppState>, task_id: String) -> Result<
 }
 
 #[tauri::command]
+async fn pause_transfer(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    state
+        .engine
+        .pause_transfer(&task_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resume_transfer(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    state
+        .engine
+        .resume_transfer(&task_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_file(app: AppHandle, path: String) -> Result<(), String> {
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String> {
+    app.opener()
+        .reveal_item_in_dir(path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
     let picked = tauri::async_runtime::spawn_blocking(move || {
         app.dialog()
@@ -203,11 +301,13 @@ async fn change_download_dir(
     new_dir: String,
     migrate_existing: bool,
 ) -> Result<DownloadDirChangeResult, String> {
-    state
+    let res = state
         .engine
         .change_download_dir(PathBuf::from(new_dir), migrate_existing)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    *state.webdrop_dir.write().await = res.download_dir.clone();
+    Ok(res)
 }
 
 #[tauri::command]
@@ -237,6 +337,74 @@ async fn set_preferences(
         .set_preferences(prefs)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_relay_config(state: State<'_, AppState>) -> Result<RelayConfig, String> {
+    Ok(state.engine.get_relay_config().await)
+}
+
+#[tauri::command]
+async fn set_relay_config(
+    state: State<'_, AppState>,
+    relay: RelayConfig,
+) -> Result<RelayConfig, String> {
+    state
+        .engine
+        .set_relay_config(relay)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable().map_err(|e| e.to_string())?;
+    } else {
+        mgr.disable().map_err(|e| e.to_string())?;
+    }
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn set_tray_unread_count(state: State<'_, AppState>, count: u32) -> Result<(), String> {
+    if let Some(tray) = state.tray.read().await.as_ref() {
+        let tip = if count > 0 {
+            format!("PineDrop — {count} 条未读消息")
+        } else {
+            "PineDrop — 局域网直连快传".to_string()
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn webdrop_status(state: State<'_, AppState>) -> Result<WebDropStatus, String> {
+    Ok(state.webdrop.status().await)
+}
+
+#[tauri::command]
+async fn start_webdrop(state: State<'_, AppState>) -> Result<WebDropStatus, String> {
+    state
+        .webdrop
+        .start(state.webdrop_dir.clone(), {
+            // Re-use engine broadcast channel via helper getter.
+            state.engine.events_sender()
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stop_webdrop(state: State<'_, AppState>) -> Result<WebDropStatus, String> {
+    Ok(state.webdrop.stop().await)
 }
 
 #[tauri::command]
@@ -361,7 +529,7 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+fn setup_tray(app: &AppHandle) -> tauri::Result<TrayIcon> {
     let show_item = MenuItem::with_id(app, "show", "打开 PineDrop", true, None::<&str>)?;
     let dir_item = MenuItem::with_id(app, "open_dir", "打开保存目录", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 PineDrop", true, None::<&str>)?;
@@ -389,6 +557,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     if let Some(state) = handle.try_state::<AppState>() {
+                        state.webdrop.stop().await;
                         state.engine.shutdown().await;
                     }
                     handle.exit(0);
@@ -410,8 +579,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
-    let _ = builder.build(app)?;
-    Ok(())
+    builder.build(app)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -422,20 +590,35 @@ pub fn run() {
         .ok();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let engine = tauri::async_runtime::block_on(CoreEngine::init(AppConfig::default()))?;
+            let profile = tauri::async_runtime::block_on(engine.get_profile());
+            let prefs = tauri::async_runtime::block_on(engine.get_preferences());
             spawn_event_bridge(handle.clone(), engine.clone());
-            app.manage(AppState { engine });
-            setup_tray(&handle)?;
+            let tray = setup_tray(&handle)?;
+            app.manage(AppState {
+                engine,
+                webdrop: WebDropServer::new(),
+                webdrop_dir: Arc::new(RwLock::new(profile.download_dir)),
+                tray: Arc::new(RwLock::new(Some(tray))),
+            });
+            if prefs.start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep PineDrop alive in the system tray so incoming LAN messages/files aren't missed.
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -444,10 +627,16 @@ pub fn run() {
             get_profile,
             update_nickname,
             list_peers,
+            get_direct_connect_uri,
+            manual_connect,
             request_pair,
             respond_pair,
             list_messages,
+            search_messages,
+            clear_messages,
             send_text,
+            broadcast_text,
+            broadcast_files,
             pick_files,
             pick_folder_to_send,
             send_clipboard_image,
@@ -455,11 +644,23 @@ pub fn run() {
             accept_transfer,
             reject_transfer,
             cancel_transfer,
+            pause_transfer,
+            resume_transfer,
+            open_file,
+            reveal_in_folder,
             pick_download_dir,
             change_download_dir,
             set_auto_accept_from_trusted,
             get_preferences,
             set_preferences,
+            get_relay_config,
+            set_relay_config,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            set_tray_unread_count,
+            webdrop_status,
+            start_webdrop,
+            stop_webdrop,
             send_test_notification,
             open_download_dir,
             subscribe_transfer_progress,

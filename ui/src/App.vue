@@ -4,6 +4,7 @@ import ChatView from '@/components/ChatView.vue'
 import PairDialog from '@/components/PairDialog.vue'
 import SettingsDialog from '@/components/SettingsDialog.vue'
 import Sidebar from '@/components/Sidebar.vue'
+import ToolsModal from '@/components/ToolsModal.vue'
 import TransferDrawer from '@/components/TransferDrawer.vue'
 import { useAppStore } from '@/stores/app'
 
@@ -21,5 +22,6 @@ onMounted(() => {
     <TransferDrawer />
     <PairDialog />
     <SettingsDialog />
+    <ToolsModal />
   </div>
 </template>

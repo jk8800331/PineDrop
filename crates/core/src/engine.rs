@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use crate::config::{current_os, AppConfig, LocalProfile, UserPreferences};
 use crate::network::{
-    bind_discovery_socket, parse_beacon, read_ctrl_frame, read_file_header, send_beacon,
-    write_ctrl_frame, write_file_header, IrohNode,
+    bind_discovery_socket, detect_local_ipv4, parse_beacon, read_ctrl_frame, read_file_header,
+    send_beacon, send_beacon_to, write_ctrl_frame, write_file_header, IrohNode,
 };
 use crate::pairing::PairingChallenge;
 use crate::store::{LocalStore, StoredMessage};
@@ -41,6 +41,8 @@ pub struct TransferProgress {
     pub total_bytes: u64,
     pub speed_bps: u64,
     pub status: TransferStatus,
+    #[serde(default)]
+    pub saved_path: Option<String>,
 }
 
 /// Offered incoming or outgoing transfer metadata tracked in memory.
@@ -53,6 +55,7 @@ pub struct TransferEntry {
     pub local_paths: Vec<PathBuf>,
     pub total_bytes: u64,
     pub cancelled: bool,
+    pub paused: bool,
 }
 
 /// Discrete domain events emitted from the core engine to the UI shell.
@@ -97,6 +100,7 @@ pub struct CoreEngine {
     transfers: Arc<RwLock<HashMap<String, TransferEntry>>>,
     store: LocalStore,
     node: IrohNode,
+    discovery_sock: Arc<RwLock<Option<Arc<tokio::net::UdpSocket>>>>,
     events: broadcast::Sender<CoreEvent>,
 }
 
@@ -137,6 +141,19 @@ impl CoreEngine {
         if let Ok(Some(saved_sound)) = store.get_setting("sound_enabled").await {
             config.sound_enabled = saved_sound != "false";
         }
+        if let Ok(Some(saved_min)) = store.get_setting("start_minimized").await {
+            config.start_minimized = saved_min == "true";
+        }
+        if let Ok(Some(saved_bw)) = store.get_setting("bandwidth_limit_mbps").await {
+            if let Ok(v) = saved_bw.parse::<u32>() {
+                config.bandwidth_limit_mbps = v;
+            }
+        }
+        if let Ok(Some(saved_relay)) = store.get_setting("relay_config").await {
+            if let Ok(parsed) = serde_json::from_str::<lan_im_proto::RelayConfig>(&saved_relay) {
+                config.relay = parsed;
+            }
+        }
 
         let node = IrohNode::bind(&data_dir, config.relay.clone()).await?;
         let fingerprint = short_fingerprint(&node.endpoint_id);
@@ -163,11 +180,94 @@ impl CoreEngine {
             transfers: Arc::new(RwLock::new(HashMap::new())),
             store,
             node,
+            discovery_sock: Arc::new(RwLock::new(None)),
             events,
         };
 
         engine.spawn_background_tasks(enable_udp_discovery);
         Ok(engine)
+    }
+
+    /// Return a copyable `endpoint_id@lan_ip:quic_port` string for manual pairing.
+    pub async fn direct_connect_uri(&self) -> String {
+        let ip = detect_local_ipv4()
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+        format!(
+            "{id}@{ip}:{port}",
+            id = self.node.endpoint_id,
+            port = self.node.quic_port
+        )
+    }
+
+    /// Manually add a peer via `endpoint_id@ip:port` or probe an IP via unicast UDP beacon.
+    pub async fn manual_connect(&self, raw: &str, nickname_hint: Option<String>) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("请输入对方直连地址或局域网 IP");
+        }
+        if let Some((id_part, addr_part)) = trimmed.split_once('@') {
+            let addr: SocketAddr = addr_part
+                .trim()
+                .parse()
+                .with_context(|| format!("无效的地址格式: {addr_part}"))?;
+            let peer_id = id_part.trim().to_string();
+            let nick = nickname_hint
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("Peer {}", short_fingerprint(&peer_id)));
+            self.register_peer_addr(peer_id.clone(), addr, nick).await;
+            if let Some(peer) = self.peers.read().await.get(&peer_id).cloned() {
+                let _ = self.events.send(CoreEvent::PeerDiscovered(peer));
+            }
+            return Ok(peer_id);
+        }
+
+        let ip: std::net::IpAddr = trimmed
+            .parse()
+            .with_context(|| format!("请输入 IP 或 endpoint_id@ip:port: {trimmed}"))?;
+        let profile = self.profile.read().await.clone();
+        let beacon = DiscoveryBeacon {
+            magic: DISCOVERY_MAGIC.to_string(),
+            endpoint_id: profile.endpoint_id,
+            nickname: profile.nickname,
+            os: profile.os,
+            quic_port: self.node.quic_port,
+            ts_ms: now_epoch_ms(),
+        };
+        if let Some(sock) = self.discovery_sock.read().await.clone() {
+            send_beacon_to(&sock, &beacon, ip).await;
+        } else {
+            let tmp = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            send_beacon_to(&tmp, &beacon, ip).await;
+        }
+        Ok(format!("probe:{ip}"))
+    }
+
+    pub async fn search_messages(
+        &self,
+        peer_id: &str,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<StoredMessage>> {
+        self.store.search_messages(peer_id, query, limit).await
+    }
+
+    pub async fn clear_messages(&self, peer_id: &str) -> Result<u64> {
+        self.store.clear_messages(peer_id).await
+    }
+
+    pub async fn get_relay_config(&self) -> lan_im_proto::RelayConfig {
+        self.config.read().await.relay.clone()
+    }
+
+    pub async fn set_relay_config(
+        &self,
+        relay: lan_im_proto::RelayConfig,
+    ) -> Result<lan_im_proto::RelayConfig> {
+        self.config.write().await.relay = relay.clone();
+        let serialized = serde_json::to_string(&relay)?;
+        self.store.set_setting("relay_config", &serialized).await?;
+        Ok(relay)
     }
 
     /// Expose the local bound QUIC listening port.
@@ -227,6 +327,11 @@ impl CoreEngine {
             match bind_discovery_socket() {
                 Ok(sock) => {
                     let sock = Arc::new(sock);
+                    let sock_holder = self.discovery_sock.clone();
+                    let sock_for_holder = sock.clone();
+                    tokio::spawn(async move {
+                        *sock_holder.write().await = Some(sock_for_holder);
+                    });
 
                     let tx_sock = sock.clone();
                     let tx_engine = self.clone();
@@ -528,6 +633,7 @@ impl CoreEngine {
                     local_paths: Vec::new(),
                     total_bytes,
                     cancelled: false,
+                    paused: false,
                 };
                 self.transfers.write().await.insert(task_id.clone(), entry);
 
@@ -666,18 +772,25 @@ impl CoreEngine {
             file.seek(std::io::SeekFrom::Start(offset)).await?;
             let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
             let mut sent_for_file = 0u64;
+            let file_started = Instant::now();
 
             while sent_for_file < remaining {
-                if self
-                    .transfers
-                    .read()
-                    .await
-                    .get(task_id)
-                    .map(|t| t.cancelled)
-                    .unwrap_or(true)
-                {
-                    let _ = send.finish();
-                    return Ok(());
+                loop {
+                    let (cancelled, paused) = self
+                        .transfers
+                        .read()
+                        .await
+                        .get(task_id)
+                        .map(|t| (t.cancelled, t.paused))
+                        .unwrap_or((true, false));
+                    if cancelled {
+                        let _ = send.finish();
+                        return Ok(());
+                    }
+                    if !paused {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                 }
                 let to_read = ((remaining - sent_for_file) as usize).min(buf.len());
                 let n = file.read(&mut buf[..to_read]).await?;
@@ -687,6 +800,17 @@ impl CoreEngine {
                 send.write_all(&buf[..n]).await?;
                 sent_for_file += n as u64;
                 bytes_done += n as u64;
+
+                // Optional bandwidth limit pacing (MiB/s, 0 = unlimited).
+                let limit_mbps = self.config.read().await.bandwidth_limit_mbps;
+                if limit_mbps > 0 {
+                    let bytes_per_sec = (limit_mbps as f64) * 1024.0 * 1024.0;
+                    let expected = Duration::from_secs_f64(sent_for_file as f64 / bytes_per_sec);
+                    let elapsed = file_started.elapsed();
+                    if expected > elapsed {
+                        tokio::time::sleep(expected - elapsed).await;
+                    }
+                }
 
                 if last_emit.elapsed() >= PROGRESS_THROTTLE {
                     let secs = started.elapsed().as_secs_f64().max(0.001);
@@ -701,6 +825,10 @@ impl CoreEngine {
                             total_bytes: entry.total_bytes,
                             speed_bps: (bytes_done as f64 / secs) as u64,
                             status: TransferStatus::Transferring,
+                            saved_path: entry
+                                .local_paths
+                                .first()
+                                .map(|p| p.to_string_lossy().to_string()),
                         }));
                     last_emit = Instant::now();
                 }
@@ -722,6 +850,10 @@ impl CoreEngine {
                 total_bytes: entry.total_bytes,
                 speed_bps: 0,
                 status: TransferStatus::Completed,
+                saved_path: entry
+                    .local_paths
+                    .first()
+                    .map(|p| p.to_string_lossy().to_string()),
             }));
         Ok(())
     }
@@ -797,6 +929,7 @@ impl CoreEngine {
                         total_bytes: entry.total_bytes,
                         speed_bps: (received as f64 / secs) as u64,
                         status: TransferStatus::Transferring,
+                        saved_path: None,
                     }));
                 last_emit = Instant::now();
             }
@@ -819,12 +952,22 @@ impl CoreEngine {
                         total_bytes: entry.total_bytes,
                         speed_bps: 0,
                         status: TransferStatus::Failed,
+                        saved_path: None,
                     }));
                 anyhow::bail!("BLAKE3 verification failed for {}", item.rel_path);
             }
         }
 
         tokio::fs::rename(&part_path, &target).await?;
+
+        // Index completed file by BLAKE3 for future instant-send deduplication.
+        if let Some(digest) = item.blake3 {
+            let hex = blake3::Hash::from(digest).to_hex().to_string();
+            let _ = self
+                .store
+                .index_file(&hex, &target, item.size, now_epoch_ms())
+                .await;
+        }
 
         if header.file_index as usize + 1 == entry.items.len() {
             self.transfers.write().await.remove(&header.task_id);
@@ -839,6 +982,7 @@ impl CoreEngine {
                     total_bytes: entry.total_bytes,
                     speed_bps: 0,
                     status: TransferStatus::Completed,
+                    saved_path: Some(target.to_string_lossy().to_string()),
                 }));
         }
         Ok(())
@@ -857,12 +1001,17 @@ impl CoreEngine {
                     total_bytes: entry.total_bytes,
                     speed_bps: 0,
                     status,
+                    saved_path: None,
                 }));
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.events.subscribe()
+    }
+
+    pub fn events_sender(&self) -> broadcast::Sender<CoreEvent> {
+        self.events.clone()
     }
 
     /// Gracefully close the underlying `iroh` QUIC endpoint before process exit.
@@ -891,6 +1040,8 @@ impl CoreEngine {
             auto_accept_from_trusted: cfg.auto_accept_from_trusted,
             notify_enabled: cfg.notify_enabled,
             sound_enabled: cfg.sound_enabled,
+            start_minimized: cfg.start_minimized,
+            bandwidth_limit_mbps: cfg.bandwidth_limit_mbps,
         }
     }
 
@@ -900,6 +1051,8 @@ impl CoreEngine {
             cfg.auto_accept_from_trusted = prefs.auto_accept_from_trusted;
             cfg.notify_enabled = prefs.notify_enabled;
             cfg.sound_enabled = prefs.sound_enabled;
+            cfg.start_minimized = prefs.start_minimized;
+            cfg.bandwidth_limit_mbps = prefs.bandwidth_limit_mbps;
         }
         self.store
             .set_setting(
@@ -927,7 +1080,76 @@ impl CoreEngine {
                 if prefs.sound_enabled { "true" } else { "false" },
             )
             .await?;
+        self.store
+            .set_setting(
+                "start_minimized",
+                if prefs.start_minimized {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .await?;
+        self.store
+            .set_setting(
+                "bandwidth_limit_mbps",
+                &prefs.bandwidth_limit_mbps.to_string(),
+            )
+            .await?;
         Ok(prefs)
+    }
+
+    pub async fn pause_transfer(&self, task_id: &str) -> Result<()> {
+        if let Some(entry) = self.transfers.write().await.get_mut(task_id) {
+            entry.paused = true;
+            let _ = self
+                .events
+                .send(CoreEvent::TransferProgress(TransferProgress {
+                    task_id: task_id.to_string(),
+                    peer_id: entry.peer_id.clone(),
+                    file_name: transfer_label(&entry.items),
+                    direction: entry.direction.clone(),
+                    bytes_done: 0,
+                    total_bytes: entry.total_bytes,
+                    speed_bps: 0,
+                    status: TransferStatus::Paused,
+                    saved_path: None,
+                }));
+        }
+        Ok(())
+    }
+
+    pub async fn resume_transfer(&self, task_id: &str) -> Result<()> {
+        if let Some(entry) = self.transfers.write().await.get_mut(task_id) {
+            entry.paused = false;
+        }
+        Ok(())
+    }
+
+    /// Broadcast a text message to multiple LAN peers at once.
+    pub async fn broadcast_text(&self, peer_ids: Vec<String>, text: String) -> Vec<StoredMessage> {
+        let mut results = Vec::new();
+        for pid in peer_ids {
+            if let Ok(msg) = self.send_text(&pid, text.clone()).await {
+                results.push(msg);
+            }
+        }
+        results
+    }
+
+    /// Broadcast files or folders to multiple LAN peers at once.
+    pub async fn broadcast_files(
+        &self,
+        peer_ids: Vec<String>,
+        paths: Vec<PathBuf>,
+    ) -> Vec<TransferProgress> {
+        let mut results = Vec::new();
+        for pid in peer_ids {
+            if let Ok(progress) = self.send_files(&pid, paths.clone()).await {
+                results.push(progress);
+            }
+        }
+        results
     }
 
     pub async fn notify_enabled(&self) -> bool {
@@ -1145,6 +1367,7 @@ impl CoreEngine {
         let task_id = Uuid::new_v4().to_string();
         let file_name = transfer_label(&items);
 
+        let first_path = local_paths.first().map(|p| p.to_string_lossy().to_string());
         self.transfers.write().await.insert(
             task_id.clone(),
             TransferEntry {
@@ -1155,6 +1378,7 @@ impl CoreEngine {
                 local_paths,
                 total_bytes,
                 cancelled: false,
+                paused: false,
             },
         );
 
@@ -1178,20 +1402,39 @@ impl CoreEngine {
             total_bytes,
             speed_bps: 0,
             status: TransferStatus::Offered,
+            saved_path: first_path,
         })
     }
 
     pub async fn accept_transfer(&self, task_id: &str) -> Result<()> {
         let download_dir = self.profile.read().await.download_dir.clone();
-        let (peer_id, resume_offsets) = {
+        let (peer_id, resume_offsets, all_instant, file_name, total_bytes, first_target) = {
             let mut transfers = self.transfers.write().await;
             let entry = transfers
                 .get_mut(task_id)
                 .context("transfer offer not found")?;
             let mut targets = Vec::new();
             let mut offsets = Vec::new();
+            let mut instant_hits = 0usize;
             for item in &entry.items {
                 let target = resolve_safe_target(&download_dir, &item.rel_path)?;
+                // BLAKE3 instant-send deduplication: skip network transfer when an identical file exists locally.
+                if let Some(digest) = item.blake3 {
+                    let hex = blake3::Hash::from(digest).to_hex().to_string();
+                    if let Ok(Some(existing)) =
+                        self.store.lookup_indexed_file(&hex, item.size).await
+                    {
+                        if let Some(parent) = target.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        if tokio::fs::copy(&existing, &target).await.is_ok() {
+                            offsets.push(item.size);
+                            targets.push(target);
+                            instant_hits += 1;
+                            continue;
+                        }
+                    }
+                }
                 let part = part_file_path(&target);
                 let existing_len = tokio::fs::metadata(&part)
                     .await
@@ -1200,8 +1443,19 @@ impl CoreEngine {
                 offsets.push(existing_len.min(item.size));
                 targets.push(target);
             }
+            let all_instant = !entry.items.is_empty() && instant_hits == entry.items.len();
+            let first_target = targets.first().map(|p| p.to_string_lossy().to_string());
+            let file_name = transfer_label(&entry.items);
+            let total_bytes = entry.total_bytes;
             entry.local_paths = targets;
-            (entry.peer_id.clone(), offsets)
+            (
+                entry.peer_id.clone(),
+                offsets,
+                all_instant,
+                file_name,
+                total_bytes,
+                first_target,
+            )
         };
 
         self.send_ctrl_frame(
@@ -1212,6 +1466,23 @@ impl CoreEngine {
             },
         )
         .await?;
+
+        if all_instant {
+            self.transfers.write().await.remove(task_id);
+            let _ = self
+                .events
+                .send(CoreEvent::TransferProgress(TransferProgress {
+                    task_id: task_id.to_string(),
+                    peer_id,
+                    file_name,
+                    direction: "receive".to_string(),
+                    bytes_done: total_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    status: TransferStatus::Completed,
+                    saved_path: first_target,
+                }));
+        }
         Ok(())
     }
 

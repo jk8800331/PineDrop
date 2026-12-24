@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { ArrowDownLeft, ArrowUpRight, CheckCircle2, FolderOpen, Trash2, X } from 'lucide-vue-next'
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  CheckCircle2,
+  ExternalLink,
+  FolderOpen,
+  Pause,
+  Play,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Progress from '@/components/ui/Progress.vue'
@@ -20,6 +30,8 @@ function statusMeta(status: TransferTask['status']) {
   switch (status) {
     case 'transferring':
       return { label: t('statusTransferring'), variant: 'accent' as const }
+    case 'paused':
+      return { label: t('statusPaused'), variant: 'warning' as const }
     case 'completed':
       return { label: t('statusCompleted'), variant: 'default' as const }
     case 'offered':
@@ -78,19 +90,56 @@ function statusMeta(status: TransferTask['status']) {
             </div>
           </div>
 
-          <Button
-            v-if="task.status === 'transferring'"
-            variant="ghost"
-            size="icon-sm"
-            :title="t('cancel')"
-            @click="store.cancelTransfer(task.task_id)"
-          >
-            <X class="h-3.5 w-3.5" />
-          </Button>
-          <CheckCircle2
-            v-else-if="task.status === 'completed'"
-            class="h-4 w-4 shrink-0 text-accent"
-          />
+          <div class="flex shrink-0 items-center gap-0.5">
+            <Button
+              v-if="task.status === 'transferring' && task.direction === 'send'"
+              variant="ghost"
+              size="icon-sm"
+              :title="t('pause')"
+              @click="store.pauseTransfer(task.task_id)"
+            >
+              <Pause class="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              v-if="task.status === 'paused' && task.direction === 'send'"
+              variant="ghost"
+              size="icon-sm"
+              :title="t('resume')"
+              @click="store.resumeTransfer(task.task_id)"
+            >
+              <Play class="h-3.5 w-3.5 text-accent" />
+            </Button>
+            <Button
+              v-if="task.status === 'transferring' || task.status === 'paused'"
+              variant="ghost"
+              size="icon-sm"
+              :title="t('cancel')"
+              @click="store.cancelTransfer(task.task_id)"
+            >
+              <X class="h-3.5 w-3.5" />
+            </Button>
+            <template v-else-if="task.status === 'completed'">
+              <Button
+                v-if="task.saved_path && store.inTauri"
+                variant="ghost"
+                size="icon-sm"
+                :title="t('openFile')"
+                @click="store.openFile(task.saved_path)"
+              >
+                <ExternalLink class="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                v-if="task.saved_path && store.inTauri"
+                variant="ghost"
+                size="icon-sm"
+                :title="t('revealFile')"
+                @click="store.revealInFolder(task.saved_path)"
+              >
+                <FolderOpen class="h-3.5 w-3.5" />
+              </Button>
+              <CheckCircle2 v-else class="h-4 w-4 shrink-0 text-accent" />
+            </template>
+          </div>
         </div>
 
         <Progress

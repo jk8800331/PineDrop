@@ -22,6 +22,14 @@ export interface TransferProgressPayload {
   total_bytes: number
   speed_bps: number
   status: TransferStatus
+  saved_path?: string | null
+}
+
+export interface WebDropStatus {
+  running: boolean
+  url: string | null
+  port: number | null
+  token: string | null
 }
 
 export type CoreEvent =
@@ -294,6 +302,8 @@ export interface UserPreferences {
   auto_accept_from_trusted: boolean
   notify_enabled: boolean
   sound_enabled: boolean
+  start_minimized: boolean
+  bandwidth_limit_mbps: number
 }
 
 export async function ipcGetPreferences(): Promise<UserPreferences> {
@@ -304,7 +314,139 @@ export async function ipcGetPreferences(): Promise<UserPreferences> {
     auto_accept_from_trusted: false,
     notify_enabled: true,
     sound_enabled: true,
+    start_minimized: false,
+    bandwidth_limit_mbps: 0,
   }
+}
+
+export async function ipcGetDirectConnectUri(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('get_direct_connect_uri')
+  }
+  return 'lan-local-demo-8f31@192.168.1.100:50066'
+}
+
+export async function ipcManualConnect(target: string, nicknameHint?: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('manual_connect', { target, nicknameHint: nicknameHint ?? null })
+  }
+  return `probe:${target}`
+}
+
+export async function ipcSearchMessages(peerId: string, query: string): Promise<ChatMessage[]> {
+  if (isTauriRuntime()) {
+    return invoke<ChatMessage[]>('search_messages', { peerId, query })
+  }
+  const q = query.trim().toLowerCase()
+  const list = await ipcListMessages(peerId)
+  return list.filter((m) => m.text.toLowerCase().includes(q))
+}
+
+export async function ipcClearMessages(peerId: string): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>('clear_messages', { peerId })
+  }
+  return 0
+}
+
+export async function ipcBroadcastText(peerIds: string[], text: string): Promise<ChatMessage[]> {
+  if (isTauriRuntime()) {
+    return invoke<ChatMessage[]>('broadcast_text', { peerIds, text })
+  }
+  return peerIds.map((pid) => ({
+    msg_id: `bc-${Date.now()}-${pid}`,
+    peer_id: pid,
+    incoming: false,
+    text,
+    ts_ms: Date.now(),
+    status: 'delivered',
+  }))
+}
+
+export async function ipcPauseTransfer(taskId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('pause_transfer', { taskId })
+  }
+}
+
+export async function ipcResumeTransfer(taskId: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('resume_transfer', { taskId })
+  }
+}
+
+export async function ipcOpenFile(path: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('open_file', { path })
+  }
+}
+
+export async function ipcRevealInFolder(path: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('reveal_in_folder', { path })
+  }
+}
+
+export async function ipcGetRelayConfig(): Promise<import('./types').RelayConfig> {
+  if (isTauriRuntime()) {
+    return invoke('get_relay_config')
+  }
+  return { mode: 'lan_only', relay_urls: [], auth_token: null }
+}
+
+export async function ipcSetRelayConfig(
+  relay: import('./types').RelayConfig,
+): Promise<import('./types').RelayConfig> {
+  if (isTauriRuntime()) {
+    return invoke('set_relay_config', { relay })
+  }
+  return relay
+}
+
+export async function ipcGetAutostartEnabled(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('get_autostart_enabled')
+  }
+  return false
+}
+
+export async function ipcSetAutostartEnabled(enabled: boolean): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return invoke<boolean>('set_autostart_enabled', { enabled })
+  }
+  return enabled
+}
+
+export async function ipcSetTrayUnreadCount(count: number): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('set_tray_unread_count', { count })
+  }
+}
+
+export async function ipcWebDropStatus(): Promise<WebDropStatus> {
+  if (isTauriRuntime()) {
+    return invoke<WebDropStatus>('webdrop_status')
+  }
+  return { running: false, url: null, port: null, token: null }
+}
+
+export async function ipcStartWebDrop(): Promise<WebDropStatus> {
+  if (isTauriRuntime()) {
+    return invoke<WebDropStatus>('start_webdrop')
+  }
+  return {
+    running: true,
+    url: 'http://192.168.1.100:48291/?t=demo1234',
+    port: 48291,
+    token: 'demo1234',
+  }
+}
+
+export async function ipcStopWebDrop(): Promise<WebDropStatus> {
+  if (isTauriRuntime()) {
+    return invoke<WebDropStatus>('stop_webdrop')
+  }
+  return { running: false, url: null, port: null, token: null }
 }
 
 export async function ipcSetPreferences(prefs: UserPreferences): Promise<UserPreferences> {

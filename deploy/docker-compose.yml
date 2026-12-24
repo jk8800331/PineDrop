@@ -1,0 +1,28 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - iroh-relay
+
+  iroh-relay:
+    image: n0computer/iroh-relay:latest
+    restart: unless-stopped
+    expose:
+      - "3340"
+    ports:
+      - "3478:3478/udp"
+    command:
+      - "--dev=false"
+      - "--enable-quic-addr-discovery"
+
+volumes:
+  caddy_data:
+  caddy_config:

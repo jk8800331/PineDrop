@@ -4,6 +4,7 @@ import {
   Laptop,
   Monitor,
   Moon,
+  QrCode,
   Radio,
   Search,
   Settings,
@@ -51,6 +52,9 @@ function osLabel(os: PeerInfo['os']) {
       </div>
 
       <div class="flex items-center gap-0.5">
+        <Button variant="ghost" size="icon-sm" :title="t('toolsTitle')" @click="store.openTools('qr')">
+          <QrCode class="h-4 w-4" />
+        </Button>
         <Button variant="ghost" size="icon-sm" :title="t('toggleLang')" @click="toggleLocale">
           <Languages class="h-4 w-4" />
         </Button>
@@ -116,7 +120,15 @@ function osLabel(os: PeerInfo['os']) {
         <div class="min-w-0 flex-1">
           <div class="flex items-center justify-between gap-1">
             <span class="truncate text-[13px] font-medium">{{ peer.nickname }}</span>
-            <ShieldCheck class="h-3.5 w-3.5 shrink-0 text-accent" />
+            <div class="flex items-center gap-1">
+              <span
+                v-if="(store.unreadByPeer[peer.endpoint_id] ?? 0) > 0"
+                class="flex h-4 min-w-4 items-center justify-center rounded-full bg-danger px-1 text-[10px] font-semibold text-white tabular-nums"
+              >
+                {{ store.unreadByPeer[peer.endpoint_id] }}
+              </span>
+              <ShieldCheck class="h-3.5 w-3.5 shrink-0 text-accent" />
+            </div>
           </div>
           <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted tabular-nums">
             <span>{{ osLabel(peer.os) }}</span>

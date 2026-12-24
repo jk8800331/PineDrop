@@ -22,6 +22,9 @@ pub struct AppConfig {
     pub auto_accept_from_trusted: bool,
     pub notify_enabled: bool,
     pub sound_enabled: bool,
+    pub start_minimized: bool,
+    /// Bandwidth cap in MiB/s for outgoing transfers (0 = unlimited).
+    pub bandwidth_limit_mbps: u32,
     /// Reserved for future self-hosted `iroh-relay` integration.
     /// Defaults to `RelayModeConfig::LanOnly` (no relay traffic).
     pub relay: RelayConfig,
@@ -33,6 +36,10 @@ pub struct UserPreferences {
     pub auto_accept_from_trusted: bool,
     pub notify_enabled: bool,
     pub sound_enabled: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub bandwidth_limit_mbps: u32,
 }
 
 impl AppConfig {
@@ -70,6 +77,8 @@ impl Default for AppConfig {
             auto_accept_from_trusted: false,
             notify_enabled: true,
             sound_enabled: true,
+            start_minimized: false,
+            bandwidth_limit_mbps: 0,
             relay: RelayConfig {
                 mode: RelayModeConfig::LanOnly,
                 relay_urls: Vec::new(),

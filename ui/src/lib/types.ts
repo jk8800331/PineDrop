@@ -85,4 +85,5 @@ export interface TransferTask {
   speed_bps: number
   status: TransferStatus
   created_at_ms: number
+  saved_path?: string | null
 }
