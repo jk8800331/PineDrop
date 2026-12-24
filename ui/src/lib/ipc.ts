@@ -214,6 +214,13 @@ export async function ipcPickFiles(): Promise<string[]> {
   return []
 }
 
+export async function ipcPickFolderToSend(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('pick_folder_to_send')
+  }
+  return null
+}
+
 export async function ipcSendFiles(
   peerId: string,
   paths: string[],

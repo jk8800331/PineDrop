@@ -64,10 +64,12 @@ cargo tauri dev
 
 - [x] 架构设计与 Cargo Workspace 分层骨架
 - [x] Vue 3 + Tailwind v4 三栏桌面 UI（配对弹窗、拖拽发送遮罩、传输队列、设置与暗黑模式）
-- [ ] 接入 `iroh` + mDNS 真实局域网自动发现与 QUIC 收发
-- [ ] 大文件/文件夹 `.part` 断点续传与 BLAKE3 完整性校验
-- [ ] 系统托盘、原生通知、macOS 本地网络权限与签名打包
-- [ ] 可选：启用预留的 `iroh-relay` 跨网段中转模式
+- [x] 接入 `iroh 1.7` + UDP 局域网自动发现、6 位 SAS 配对与 QUIC 实时聊天
+- [x] 文件/文件夹递归传输、`.part` 断点续传、BLAKE3 校验与 100ms 节流进度流
+- [x] 保存目录浏览修改与安全文件迁移（同盘秒移、跨盘复制删源、防覆盖）
+- [x] 系统托盘常驻、原生系统通知与 Web Audio 多场景提示音
+- [x] `pinedrop` CLI 与内置 **MCP stdio 服务**（详见 [docs/agent-mcp.md](docs/agent-mcp.md)）
+- [ ] macOS 签名与公证、可选开启预留的 `iroh-relay` 跨网段中转模式
 
 ## 参与贡献
 

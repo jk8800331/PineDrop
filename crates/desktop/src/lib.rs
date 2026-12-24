@@ -7,7 +7,12 @@ use lan_im_core::{
     store::StoredMessage,
     DownloadDirChangeResult, LocalProfile, PeerInfo, UserPreferences,
 };
-use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
+use tauri::{
+    ipc::Channel,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
@@ -102,6 +107,20 @@ async fn pick_files(app: AppHandle) -> Result<Vec<String>, String> {
     .await
     .map_err(|e| e.to_string())?;
     Ok(paths)
+}
+
+#[tauri::command]
+async fn pick_folder_to_send(app: AppHandle) -> Result<Option<String>, String> {
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .and_then(|p| p.into_path().ok())
+            .map(|pb| pb.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked)
 }
 
 #[tauri::command]
@@ -315,6 +334,67 @@ fn spawn_event_bridge(app: AppHandle, engine: CoreEngine) {
     });
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "打开 PineDrop", true, None::<&str>)?;
+    let dir_item = MenuItem::with_id(app, "open_dir", "打开保存目录", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 PineDrop", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &dir_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("PineDrop — 局域网直连快传")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "open_dir" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = handle.try_state::<AppState>() {
+                        let dir = state.engine.get_profile().await.download_dir;
+                        let _ = tokio::fs::create_dir_all(&dir).await;
+                        let _ = handle
+                            .opener()
+                            .open_path(dir.to_string_lossy().to_string(), None::<&str>);
+                    }
+                });
+            }
+            "quit" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = handle.try_state::<AppState>() {
+                        state.engine.shutdown().await;
+                    }
+                    handle.exit(0);
+                });
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -329,9 +409,17 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let engine = tauri::async_runtime::block_on(CoreEngine::init(AppConfig::default()))?;
-            spawn_event_bridge(handle, engine.clone());
+            spawn_event_bridge(handle.clone(), engine.clone());
             app.manage(AppState { engine });
+            setup_tray(&handle)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Keep PineDrop alive in the system tray so incoming LAN messages/files aren't missed.
+                api.prevent_close();
+                let _ = window.hide();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_profile,
@@ -342,6 +430,7 @@ pub fn run() {
             list_messages,
             send_text,
             pick_files,
+            pick_folder_to_send,
             send_files,
             accept_transfer,
             reject_transfer,

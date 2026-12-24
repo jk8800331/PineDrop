@@ -11,6 +11,7 @@ import {
   ipcOpenDownloadDir,
   ipcPickDownloadDir,
   ipcPickFiles,
+  ipcPickFolderToSend,
   ipcRejectTransfer,
   ipcRequestPair,
   ipcRespondPair,
@@ -321,6 +322,14 @@ export const useAppStore = defineStore('app', () => {
     await sendFilePathsNative(paths)
   }
 
+  async function pickAndSendFolderNative() {
+    const peer = selectedPeer.value
+    if (!peer || !inTauri.value) return
+    const folder = await ipcPickFolderToSend()
+    if (!folder) return
+    await sendFilePathsNative([folder])
+  }
+
   async function sendFilePathsNative(paths: string[]) {
     const peer = selectedPeer.value
     if (!peer || paths.length === 0 || !inTauri.value) return
@@ -490,6 +499,7 @@ export const useAppStore = defineStore('app', () => {
     unpairPeer,
     sendText,
     pickAndSendFilesNative,
+    pickAndSendFolderNative,
     sendFilePathsNative,
     queueFileTransfer,
     acceptTransfer,
