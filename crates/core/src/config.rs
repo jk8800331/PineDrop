@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use directories::ProjectDirs;
-use lan_im_proto::{DeviceOs, RelayConfig, RelayModeConfig};
+use lan_im_proto::{DeviceOs, RelayConfig, RelayModeConfig, UserPresence};
 use serde::{Deserialize, Serialize};
 
 /// Local user profile persisted on disk (zero login, no server required).
@@ -12,6 +12,10 @@ pub struct LocalProfile {
     pub os: DeviceOs,
     pub fingerprint: String,
     pub download_dir: PathBuf,
+    #[serde(default)]
+    pub presence: UserPresence,
+    #[serde(default)]
+    pub status_text: String,
 }
 
 /// Top-level application configuration.
@@ -24,6 +28,8 @@ pub struct AppConfig {
     pub sound_enabled: bool,
     pub nudge_enabled: bool,
     pub start_minimized: bool,
+    pub presence: UserPresence,
+    pub status_text: String,
     /// Bandwidth cap in MiB/s for outgoing transfers (0 = unlimited).
     pub bandwidth_limit_mbps: u32,
     /// Send message shortcut mode: `"enter"` or `"ctrl_enter"`.
@@ -106,6 +112,8 @@ impl Default for AppConfig {
             sound_enabled: true,
             nudge_enabled: true,
             start_minimized: false,
+            presence: UserPresence::Online,
+            status_text: String::new(),
             bandwidth_limit_mbps: 0,
             send_shortcut: default_send_shortcut(),
             screenshot_shortcut: default_screenshot_shortcut(),

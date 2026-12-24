@@ -2,6 +2,8 @@
 import { onMounted } from 'vue'
 import ChatView from '@/components/ChatView.vue'
 import PairDialog from '@/components/PairDialog.vue'
+import ProfileDialog from '@/components/ProfileDialog.vue'
+import ScreenshotEditor from '@/components/ScreenshotEditor.vue'
 import SettingsDialog from '@/components/SettingsDialog.vue'
 import Sidebar from '@/components/Sidebar.vue'
 import ToolsModal from '@/components/ToolsModal.vue'
@@ -21,6 +23,8 @@ onMounted(() => {
     <ChatView />
     <TransferDrawer />
     <PairDialog />
+    <ProfileDialog />
+    <ScreenshotEditor />
     <SettingsDialog />
     <ToolsModal />
   </div>

@@ -10,6 +10,7 @@ import type {
   StoredTransfer,
   TransferStatus,
   TrustState,
+  UserPresence,
 } from './types'
 import {
   DEFAULT_NUDGE_SHORTCUT,
@@ -89,6 +90,8 @@ export async function ipcGetProfile(): Promise<LocalProfile> {
     os: 'windows',
     fingerprint: 'A84F-21C9',
     download_dir: 'D:\\Downloads\\PineDrop',
+    presence: 'online',
+    status_text: '在线，随时接收文件',
   }
 }
 
@@ -98,6 +101,17 @@ export async function ipcUpdateNickname(nickname: string): Promise<LocalProfile>
   }
   const base = await ipcGetProfile()
   return { ...base, nickname }
+}
+
+export async function ipcUpdatePresence(
+  presence: UserPresence,
+  statusText: string,
+): Promise<LocalProfile> {
+  if (isTauriRuntime()) {
+    return invoke<LocalProfile>('update_presence', { presence, statusText })
+  }
+  const base = await ipcGetProfile()
+  return { ...base, presence, status_text: statusText }
 }
 
 export async function ipcListPeers(): Promise<PeerInfo[]> {
@@ -116,6 +130,8 @@ export async function ipcListPeers(): Promise<PeerInfo[]> {
       auto_accept_files: true,
       last_seen_ms: now - 4_000,
       fingerprint: '4C91-E7B2',
+      presence: 'online',
+      status_text: '改版评审中，欢迎发文件',
     },
     {
       endpoint_id: 'peer-win-laptop',
@@ -127,6 +143,8 @@ export async function ipcListPeers(): Promise<PeerInfo[]> {
       auto_accept_files: false,
       last_seen_ms: now - 15_000,
       fingerprint: '9F02-64D1',
+      presence: 'busy',
+      status_text: '开会中，稍后回复',
     },
     {
       endpoint_id: 'peer-mac-mini',
@@ -138,6 +156,8 @@ export async function ipcListPeers(): Promise<PeerInfo[]> {
       auto_accept_files: false,
       last_seen_ms: now - 2_000,
       fingerprint: '7B3A-118E',
+      presence: 'away',
+      status_text: '渲染视频中',
     },
     {
       endpoint_id: 'peer-win-test',
@@ -149,6 +169,8 @@ export async function ipcListPeers(): Promise<PeerInfo[]> {
       auto_accept_files: false,
       last_seen_ms: now - 3600_000,
       fingerprint: '2D66-C095',
+      presence: 'online',
+      status_text: '',
     },
   ]
 }

@@ -36,6 +36,7 @@ import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 import Progress from '@/components/ui/Progress.vue'
 import { useI18n } from '@/lib/i18n'
+import { presenceMeta, presenceTooltip } from '@/lib/presence'
 import { formatShortcut, matchesSendShortcut, matchesShortcut } from '@/lib/shortcuts'
 import type { ChatMessage, TransferStatus } from '@/lib/types'
 import { cn, formatBytes, formatSpeed, formatTime } from '@/lib/utils'
@@ -417,10 +418,23 @@ function onDragLeave(e: DragEvent) {
       <!-- Peer Header -->
       <header class="flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4">
         <div class="flex min-w-0 items-center gap-3">
-          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-muted text-foreground">
+          <button
+            type="button"
+            class="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-surface-muted text-foreground hover:ring-2 hover:ring-accent/40 cursor-pointer"
+            :title="`${t('viewProfile')} · ${presenceTooltip(store.selectedPeer.presence, store.selectedPeer.status_text, store.selectedPeer.online)}`"
+            @click="store.openPeerProfile(store.selectedPeer.endpoint_id)"
+          >
             <Laptop v-if="store.selectedPeer.os === 'macos'" class="h-4 w-4" />
             <Monitor v-else class="h-4 w-4" />
-          </div>
+            <span
+              :class="
+                cn(
+                  'absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-surface',
+                  presenceMeta(store.selectedPeer.presence, store.selectedPeer.online).dotClass,
+                )
+              "
+            />
+          </button>
           <div class="min-w-0">
             <div class="flex items-center gap-2">
               <h1 class="truncate text-sm font-semibold">{{ store.selectedPeer.nickname }}</h1>
@@ -434,7 +448,15 @@ function onDragLeave(e: DragEvent) {
               </Badge>
             </div>
             <div class="flex items-center gap-1.5 font-mono text-[11px] text-muted tabular-nums">
-              <span>{{ store.selectedPeer.online ? t('lanDirectOnline') : t('offline') }}</span>
+              <span :class="cn('font-sans font-medium', presenceMeta(store.selectedPeer.presence, store.selectedPeer.online).textClass)">
+                {{ presenceMeta(store.selectedPeer.presence, store.selectedPeer.online).label }}
+              </span>
+              <template v-if="store.selectedPeer.online && store.selectedPeer.status_text">
+                <span>·</span>
+                <span class="truncate font-sans max-w-[160px]" :title="store.selectedPeer.status_text">
+                  {{ store.selectedPeer.status_text }}
+                </span>
+              </template>
               <span>·</span>
               <span>{{ store.selectedPeer.ip_hint ?? '—' }}</span>
               <span>·</span>
@@ -1007,6 +1029,9 @@ function onDragLeave(e: DragEvent) {
               </div>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
+              <Button variant="outline" size="sm" @click="store.openScreenshotEditor()">
+                {{ t('editorEditBtn') }}
+              </Button>
               <Button variant="ghost" size="icon-sm" :title="t('cancel')" @click="store.discardStagedScreenshot">
                 <X class="h-4 w-4" />
               </Button>

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use lan_im_proto::{AckStatus, DeviceOs, PeerInfo, TransferStatus, TrustState};
+use lan_im_proto::{AckStatus, DeviceOs, PeerInfo, TransferStatus, TrustState, UserPresence};
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
 
@@ -180,6 +180,8 @@ impl LocalStore {
                     auto_accept_files: auto_accept != 0,
                     last_seen_ms,
                     fingerprint,
+                    presence: UserPresence::Online,
+                    status_text: String::new(),
                 },
             )
             .collect())

@@ -26,6 +26,17 @@ pub const DISCOVERY_MULTICAST_ADDR: &str = "224.0.0.167";
 pub const DISCOVERY_PORT: u16 = 45123;
 pub const DISCOVERY_MAGIC: &str = "PINEDROP1";
 
+/// User-selected presence state shown next to device avatars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UserPresence {
+    #[default]
+    Online,
+    Busy,
+    Away,
+    Invisible,
+}
+
 /// Compact UDP beacon broadcast on the LAN so peers discover each other's
 /// `EndpointId` and direct QUIC port with zero servers required.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +47,10 @@ pub struct DiscoveryBeacon {
     pub os: DeviceOs,
     pub quic_port: u16,
     pub ts_ms: i64,
+    #[serde(default)]
+    pub presence: UserPresence,
+    #[serde(default)]
+    pub status_text: String,
 }
 
 #[derive(Debug, Error)]
@@ -103,6 +118,10 @@ pub struct PeerInfo {
     pub last_seen_ms: i64,
     /// Short fingerprint derived from EndpointId for visual verification.
     pub fingerprint: String,
+    #[serde(default)]
+    pub presence: UserPresence,
+    #[serde(default)]
+    pub status_text: String,
 }
 
 /// Metadata for a single file inside a file/folder transfer offer.
@@ -193,6 +212,11 @@ pub enum ControlFrame {
     },
     Nudge {
         nudge_id: String,
+        ts_ms: i64,
+    },
+    PresenceUpdate {
+        presence: UserPresence,
+        status_text: String,
         ts_ms: i64,
     },
 }
@@ -345,6 +369,28 @@ mod tests {
             ControlFrame::Nudge { nudge_id, ts_ms } => {
                 assert_eq!(nudge_id, "n1");
                 assert_eq!(ts_ms, 1_700_000_000_123);
+            }
+            _ => panic!("unexpected frame variant"),
+        }
+    }
+
+    #[test]
+    fn presence_frame_roundtrip() {
+        let frame = ControlFrame::PresenceUpdate {
+            presence: UserPresence::Busy,
+            status_text: "开会中".into(),
+            ts_ms: 1_700_000_000_456,
+        };
+        let encoded = encode_frame(&frame, MAX_CTRL_FRAME_SIZE).unwrap();
+        match decode_frame(&encoded[4..]).unwrap() {
+            ControlFrame::PresenceUpdate {
+                presence,
+                status_text,
+                ts_ms,
+            } => {
+                assert_eq!(presence, UserPresence::Busy);
+                assert_eq!(status_text, "开会中");
+                assert_eq!(ts_ms, 1_700_000_000_456);
             }
             _ => panic!("unexpected frame variant"),
         }

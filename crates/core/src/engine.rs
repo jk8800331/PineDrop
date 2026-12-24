@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use lan_im_proto::{
     derive_sas_code, short_fingerprint, AckStatus, ControlFrame, DiscoveryBeacon, FileOfferItem,
-    FileStreamHeader, PeerInfo, TransferStatus, TrustState, ALPN_CTRL, ALPN_FILE,
+    FileStreamHeader, PeerInfo, TransferStatus, TrustState, UserPresence, ALPN_CTRL, ALPN_FILE,
     DEFAULT_CHUNK_SIZE, DISCOVERY_MAGIC,
 };
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,14 @@ impl CoreEngine {
         if let Ok(Some(saved_nudge_sc)) = store.get_setting("nudge_shortcut").await {
             config.nudge_shortcut = saved_nudge_sc;
         }
+        if let Ok(Some(saved_presence)) = store.get_setting("presence").await {
+            if let Ok(p) = serde_json::from_str::<UserPresence>(&format!("\"{saved_presence}\"")) {
+                config.presence = p;
+            }
+        }
+        if let Ok(Some(saved_status_text)) = store.get_setting("status_text").await {
+            config.status_text = saved_status_text;
+        }
         if let Ok(Some(saved_relay)) = store.get_setting("relay_config").await {
             if let Ok(parsed) = serde_json::from_str::<lan_im_proto::RelayConfig>(&saved_relay) {
                 config.relay = parsed;
@@ -185,6 +193,8 @@ impl CoreEngine {
             os: current_os(),
             fingerprint,
             download_dir: config.download_dir.clone(),
+            presence: config.presence,
+            status_text: config.status_text.clone(),
         };
 
         let mut peer_map = HashMap::new();
@@ -265,6 +275,8 @@ impl CoreEngine {
             os: profile.os,
             quic_port: self.node.quic_port,
             ts_ms: now_epoch_ms(),
+            presence: profile.presence,
+            status_text: profile.status_text,
         };
         if let Some(sock) = self.discovery_sock.read().await.clone() {
             send_beacon_to(&sock, &beacon, ip).await;
@@ -363,6 +375,8 @@ impl CoreEngine {
             auto_accept_files: false,
             last_seen_ms: now_ms,
             fingerprint: short_fingerprint(&peer_id),
+            presence: UserPresence::Online,
+            status_text: String::new(),
         });
         entry.nickname = nickname;
         entry.ip_hint = Some(addr.ip().to_string());
@@ -413,6 +427,9 @@ impl CoreEngine {
                         loop {
                             interval.tick().await;
                             let profile = tx_engine.profile.read().await.clone();
+                            if profile.presence == UserPresence::Invisible {
+                                continue;
+                            }
                             let beacon = DiscoveryBeacon {
                                 magic: DISCOVERY_MAGIC.to_string(),
                                 endpoint_id: profile.endpoint_id,
@@ -420,6 +437,8 @@ impl CoreEngine {
                                 os: profile.os,
                                 quic_port: tx_engine.node.quic_port,
                                 ts_ms: now_epoch_ms(),
+                                presence: profile.presence,
+                                status_text: profile.status_text,
                             };
                             send_beacon(&tx_sock, &beacon).await;
                         }
@@ -494,41 +513,60 @@ impl CoreEngine {
             .await
             .insert(peer_id.clone(), quic_addr);
 
-        let (is_new, updated_peer) = {
+        let is_invisible = discovered.beacon.presence == UserPresence::Invisible;
+        let (is_new, updated_peer, went_offline) = {
             let mut peers = self.peers.write().await;
             if let Some(existing) = peers.get_mut(&peer_id) {
-                let was_offline = !existing.online;
-                let changed = was_offline
+                let was_online = existing.online;
+                let next_online = !is_invisible;
+                let changed = existing.online != next_online
                     || existing.nickname != discovered.beacon.nickname
-                    || existing.ip_hint.as_deref() != Some(ip_str.as_str());
+                    || existing.ip_hint.as_deref() != Some(ip_str.as_str())
+                    || existing.presence != discovered.beacon.presence
+                    || existing.status_text != discovered.beacon.status_text;
                 existing.nickname = discovered.beacon.nickname;
                 existing.os = discovered.beacon.os;
                 existing.ip_hint = Some(ip_str);
-                existing.online = true;
+                existing.online = next_online;
+                existing.presence = discovered.beacon.presence;
+                existing.status_text = discovered.beacon.status_text;
                 existing.last_seen_ms = now_ms;
-                (false, changed.then(|| existing.clone()))
+                (
+                    false,
+                    changed.then(|| existing.clone()),
+                    was_online && !next_online,
+                )
             } else {
                 let info = PeerInfo {
                     endpoint_id: peer_id.clone(),
                     nickname: discovered.beacon.nickname,
                     os: discovered.beacon.os,
                     ip_hint: Some(ip_str),
-                    online: true,
+                    online: !is_invisible,
                     trust_state: TrustState::Discovered,
                     auto_accept_files: false,
                     last_seen_ms: now_ms,
                     fingerprint: short_fingerprint(&peer_id),
+                    presence: discovered.beacon.presence,
+                    status_text: discovered.beacon.status_text,
                 };
                 peers.insert(peer_id.clone(), info.clone());
-                (true, Some(info))
+                (true, Some(info), false)
             }
         };
 
         if let Some(peer) = updated_peer {
             if is_new {
-                let _ = self.events.send(CoreEvent::PeerDiscovered(peer));
+                if !is_invisible {
+                    let _ = self.events.send(CoreEvent::PeerDiscovered(peer));
+                }
             } else {
                 let _ = self.events.send(CoreEvent::PeerUpdated(peer));
+                if went_offline {
+                    let _ = self.events.send(CoreEvent::PeerOffline {
+                        endpoint_id: peer_id,
+                    });
+                }
             }
         }
     }
@@ -587,6 +625,8 @@ impl CoreEngine {
                             auto_accept_files: false,
                             last_seen_ms: now_ms,
                             fingerprint: short_fingerprint(remote_id),
+                            presence: UserPresence::Online,
+                            status_text: String::new(),
                         });
                     entry.nickname = nickname.clone();
                     entry.os = os;
@@ -622,6 +662,8 @@ impl CoreEngine {
                             auto_accept_files: false,
                             last_seen_ms: now_ms,
                             fingerprint: short_fingerprint(remote_id),
+                            presence: UserPresence::Online,
+                            status_text: String::new(),
                         });
                     entry.nickname = nickname;
                     entry.os = os;
@@ -824,6 +866,35 @@ impl CoreEngine {
                     peer_name,
                     ts_ms,
                 });
+                Ok(None)
+            }
+            ControlFrame::PresenceUpdate {
+                presence,
+                status_text,
+                ts_ms: _,
+            } => {
+                let is_invisible = presence == UserPresence::Invisible;
+                let (updated, went_offline) = {
+                    let mut peers = self.peers.write().await;
+                    if let Some(entry) = peers.get_mut(remote_id) {
+                        let was_online = entry.online;
+                        entry.presence = presence;
+                        entry.status_text = status_text;
+                        entry.online = !is_invisible;
+                        entry.last_seen_ms = now_ms;
+                        (Some(entry.clone()), was_online && is_invisible)
+                    } else {
+                        (None, false)
+                    }
+                };
+                if let Some(peer) = updated {
+                    let _ = self.events.send(CoreEvent::PeerUpdated(peer));
+                }
+                if went_offline {
+                    let _ = self.events.send(CoreEvent::PeerOffline {
+                        endpoint_id: remote_id.to_string(),
+                    });
+                }
                 Ok(None)
             }
             ControlFrame::Hello { .. } => Ok(None),
@@ -1213,6 +1284,48 @@ impl CoreEngine {
         p.clone()
     }
 
+    pub async fn update_presence(
+        &self,
+        presence: UserPresence,
+        status_text: String,
+    ) -> LocalProfile {
+        let cleaned = status_text.trim().chars().take(60).collect::<String>();
+        let snapshot = {
+            let mut p = self.profile.write().await;
+            p.presence = presence;
+            p.status_text = cleaned.clone();
+            p.clone()
+        };
+        {
+            let mut cfg = self.config.write().await;
+            cfg.presence = presence;
+            cfg.status_text = cleaned.clone();
+        }
+        if let Ok(serialized) = serde_json::to_string(&presence) {
+            let _ = self
+                .store
+                .set_setting("presence", serialized.trim_matches('"'))
+                .await;
+        }
+        let _ = self.store.set_setting("status_text", &cleaned).await;
+
+        // Immediately notify known reachable peers so presence flips instantly.
+        let peer_ids: Vec<String> = self.peer_addrs.read().await.keys().cloned().collect();
+        let frame = ControlFrame::PresenceUpdate {
+            presence,
+            status_text: cleaned,
+            ts_ms: now_epoch_ms(),
+        };
+        for pid in peer_ids {
+            let eng = self.clone();
+            let f = frame.clone();
+            tokio::spawn(async move {
+                let _ = eng.send_ctrl_frame(&pid, &f).await;
+            });
+        }
+        snapshot
+    }
+
     pub async fn get_preferences(&self) -> UserPreferences {
         let cfg = self.config.read().await;
         UserPreferences {
@@ -1449,6 +1562,9 @@ impl CoreEngine {
     /// so LAN devices appear or update immediately without waiting for the next timer tick.
     pub async fn refresh_discovery(&self) -> Result<Vec<PeerInfo>> {
         let profile = self.profile.read().await.clone();
+        if profile.presence == UserPresence::Invisible {
+            return Ok(self.list_peers().await);
+        }
         let beacon = DiscoveryBeacon {
             magic: DISCOVERY_MAGIC.to_string(),
             endpoint_id: profile.endpoint_id,
@@ -1456,6 +1572,8 @@ impl CoreEngine {
             os: profile.os,
             quic_port: self.node.quic_port,
             ts_ms: now_epoch_ms(),
+            presence: profile.presence,
+            status_text: profile.status_text,
         };
 
         let known_ips: Vec<std::net::IpAddr> = self
