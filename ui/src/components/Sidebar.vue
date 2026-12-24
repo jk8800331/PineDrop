@@ -36,23 +36,23 @@ function osLabel(os: PeerInfo['os']) {
 </script>
 
 <template>
-  <aside class="flex h-full w-[268px] shrink-0 flex-col border-r border-border bg-surface">
+  <aside class="flex h-full w-[292px] shrink-0 flex-col border-r border-border bg-surface">
     <!-- Brand Header -->
-    <div class="flex h-14 items-center justify-between border-b border-border px-4">
-      <div class="flex items-center gap-2.5">
-        <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-accent-soft text-accent">
+    <div class="flex h-14 items-center justify-between gap-2 border-b border-border px-3">
+      <div class="flex min-w-0 items-center gap-2">
+        <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent">
           <Radio class="h-4 w-4" />
         </div>
-        <div class="leading-tight">
+        <div class="min-w-0 leading-tight">
           <div class="text-sm font-semibold tracking-tight text-foreground">PineDrop</div>
-          <div class="flex items-center gap-1 text-[11px] text-muted">
-            <Wifi class="h-3 w-3 text-accent" />
+          <div class="flex items-center gap-1 whitespace-nowrap text-[11px] text-muted">
+            <Wifi class="h-3 w-3 shrink-0 text-accent" />
             <span>{{ t('lanOnly') }}</span>
           </div>
         </div>
       </div>
 
-      <div class="flex items-center gap-0.5">
+      <div class="flex shrink-0 items-center gap-0.5">
         <Button variant="ghost" size="icon-sm" :title="t('toolsTitle')" @click="store.openTools('qr')">
           <QrCode class="h-4 w-4" />
         </Button>

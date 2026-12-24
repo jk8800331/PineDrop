@@ -190,7 +190,16 @@ impl CoreEngine {
 
     /// Return a copyable `endpoint_id@lan_ip:quic_port` string for manual pairing.
     pub async fn direct_connect_uri(&self) -> String {
-        let ip = detect_local_ipv4()
+        self.direct_connect_uri_with_ip(None).await
+    }
+
+    /// Return a copyable `endpoint_id@ip:quic_port` string using an optional explicit IPv4.
+    pub async fn direct_connect_uri_with_ip(&self, preferred_ip: Option<&str>) -> String {
+        let ip = preferred_ip
+            .and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+            .filter(|v4| !v4.is_unspecified())
+            .map(std::net::IpAddr::V4)
+            .or_else(detect_local_ipv4)
             .map(|i| i.to_string())
             .unwrap_or_else(|| "127.0.0.1".to_string());
         format!(
@@ -636,6 +645,18 @@ impl CoreEngine {
                     paused: false,
                 };
                 self.transfers.write().await.insert(task_id.clone(), entry);
+
+                let file_msg = StoredMessage {
+                    msg_id: format!("file-{task_id}"),
+                    peer_id: remote_id.to_string(),
+                    incoming: true,
+                    text: encode_file_message(&task_id, &file_name, total_bytes, items.len()),
+                    ts_ms: now_ms,
+                    status: AckStatus::Delivered,
+                    reply_to: None,
+                };
+                let _ = self.store.save_message(&file_msg).await;
+                let _ = self.events.send(CoreEvent::MessageReceived(file_msg));
 
                 let _ = self.events.send(CoreEvent::TransferOffered {
                     task_id: task_id.clone(),
@@ -1427,6 +1448,20 @@ impl CoreEngine {
             .events
             .send(CoreEvent::TransferProgress(initial_progress.clone()));
 
+        let outgoing_file_msg = StoredMessage {
+            msg_id: format!("file-{task_id}"),
+            peer_id: peer_id.to_string(),
+            incoming: false,
+            text: encode_file_message(&task_id, &file_name, total_bytes, preliminary_items.len()),
+            ts_ms: now_epoch_ms(),
+            status: AckStatus::Delivered,
+            reply_to: None,
+        };
+        let _ = self.store.save_message(&outgoing_file_msg).await;
+        let _ = self
+            .events
+            .send(CoreEvent::MessageReceived(outgoing_file_msg));
+
         let mut items = Vec::with_capacity(expanded.len());
         let mut local_paths = Vec::with_capacity(expanded.len());
         for (path, rel_path, size) in expanded {
@@ -1608,6 +1643,16 @@ impl CoreEngine {
             .await;
         Ok(())
     }
+}
+
+fn encode_file_message(task_id: &str, name: &str, size: u64, item_count: usize) -> String {
+    let payload = serde_json::json!({
+        "task_id": task_id,
+        "name": name,
+        "size": size,
+        "item_count": item_count,
+    });
+    format!("[[PINEDROP_FILE]]{payload}")
 }
 
 fn transfer_label(items: &[FileOfferItem]) -> String {

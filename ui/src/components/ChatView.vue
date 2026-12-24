@@ -337,7 +337,15 @@ function onDragLeave(e: DragEvent) {
                     class="max-h-56 w-auto rounded-lg object-contain"
                   />
                 </button>
-                <div class="flex items-center gap-2.5">
+                <div
+                  class="flex items-center gap-2.5 cursor-pointer"
+                  @click="
+                    (() => {
+                      const task = store.transfers.find((tr) => tr.task_id === msg.attachment?.task_id)
+                      if (task?.saved_path && store.inTauri) void store.revealInFolder(task.saved_path)
+                    })()
+                  "
+                >
                   <div
                     :class="
                       cn(

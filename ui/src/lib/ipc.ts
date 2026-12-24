@@ -30,6 +30,15 @@ export interface WebDropStatus {
   url: string | null
   port: number | null
   token: string | null
+  selected_ip: string | null
+}
+
+export interface LocalIpOption {
+  ip: string
+  interface_name: string
+  is_virtual: boolean
+  has_gateway: boolean
+  is_recommended: boolean
 }
 
 export type CoreEvent =
@@ -326,11 +335,48 @@ export async function ipcGetPreferences(): Promise<UserPreferences> {
   }
 }
 
-export async function ipcGetDirectConnectUri(): Promise<string> {
+export async function ipcListLocalIps(): Promise<LocalIpOption[]> {
   if (isTauriRuntime()) {
-    return invoke<string>('get_direct_connect_uri')
+    return invoke<LocalIpOption[]>('list_local_ips')
   }
-  return 'lan-local-demo-8f31@192.168.1.100:50066'
+  return [
+    {
+      ip: '192.168.1.143',
+      interface_name: '以太网',
+      is_virtual: false,
+      has_gateway: true,
+      is_recommended: true,
+    },
+    {
+      ip: '192.168.1.121',
+      interface_name: 'WLAN',
+      is_virtual: false,
+      has_gateway: false,
+      is_recommended: false,
+    },
+    {
+      ip: '192.168.56.1',
+      interface_name: 'VirtualBox Host-Only Network',
+      is_virtual: true,
+      has_gateway: false,
+      is_recommended: false,
+    },
+    {
+      ip: '198.18.0.1',
+      interface_name: 'Mihomo',
+      is_virtual: true,
+      has_gateway: true,
+      is_recommended: false,
+    },
+  ]
+}
+
+export async function ipcGetDirectConnectUri(ip?: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('get_direct_connect_uri', { ip: ip ?? null })
+  }
+  const host = ip || '192.168.1.143'
+  return `lan-local-demo-8f31@${host}:50066`
 }
 
 export async function ipcManualConnect(target: string, nicknameHint?: string): Promise<string> {
@@ -434,18 +480,33 @@ export async function ipcWebDropStatus(): Promise<WebDropStatus> {
   if (isTauriRuntime()) {
     return invoke<WebDropStatus>('webdrop_status')
   }
-  return { running: false, url: null, port: null, token: null }
+  return { running: false, url: null, port: null, token: null, selected_ip: null }
 }
 
-export async function ipcStartWebDrop(): Promise<WebDropStatus> {
+export async function ipcStartWebDrop(ip?: string): Promise<WebDropStatus> {
   if (isTauriRuntime()) {
-    return invoke<WebDropStatus>('start_webdrop')
+    return invoke<WebDropStatus>('start_webdrop', { ip: ip ?? null })
+  }
+  const host = ip || '192.168.1.143'
+  return {
+    running: true,
+    url: `http://${host}:48291/?t=demo1234`,
+    port: 48291,
+    token: 'demo1234',
+    selected_ip: host,
+  }
+}
+
+export async function ipcSetWebDropIp(ip: string): Promise<WebDropStatus> {
+  if (isTauriRuntime()) {
+    return invoke<WebDropStatus>('set_webdrop_ip', { ip })
   }
   return {
     running: true,
-    url: 'http://192.168.1.100:48291/?t=demo1234',
+    url: `http://${ip}:48291/?t=demo1234`,
     port: 48291,
     token: 'demo1234',
+    selected_ip: ip,
   }
 }
 
@@ -453,7 +514,7 @@ export async function ipcStopWebDrop(): Promise<WebDropStatus> {
   if (isTauriRuntime()) {
     return invoke<WebDropStatus>('stop_webdrop')
   }
-  return { running: false, url: null, port: null, token: null }
+  return { running: false, url: null, port: null, token: null, selected_ip: null }
 }
 
 export async function ipcSetPreferences(prefs: UserPreferences): Promise<UserPreferences> {

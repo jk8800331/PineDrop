@@ -9,5 +9,6 @@ pub mod webdrop;
 pub use config::{AppConfig, LocalProfile, UserPreferences};
 pub use engine::{CoreEngine, CoreEvent, TransferProgress};
 pub use lan_im_proto::*;
+pub use network::LocalIpOption;
 pub use transfer::DownloadDirChangeResult;
 pub use webdrop::{WebDropServer, WebDropStatus};
