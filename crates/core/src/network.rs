@@ -17,7 +17,7 @@ use lan_im_proto::{
 };
 use netdev::interface::types::InterfaceType;
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
@@ -40,8 +40,75 @@ impl DiscoveredPeer {
     }
 }
 
+/// Active physical LAN IPv4 address paired with its subnet directed broadcast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LanDiscoveryTarget {
+    ip: Ipv4Addr,
+    broadcast: Option<Ipv4Addr>,
+}
+
+fn directed_broadcast_v4(ip: Ipv4Addr, prefix_len: u8) -> Option<Ipv4Addr> {
+    if prefix_len >= 31 {
+        return None;
+    }
+    let mask = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    let bcast = Ipv4Addr::from(u32::from(ip) | !mask);
+    if bcast == ip || bcast.is_unspecified() || bcast.is_loopback() || bcast.is_multicast() {
+        return None;
+    }
+    Some(bcast)
+}
+
+fn is_virtual_interface(iface: &netdev::Interface) -> bool {
+    let type_virtual = matches!(
+        iface.if_type,
+        InterfaceType::Tunnel
+            | InterfaceType::ProprietaryVirtual
+            | InterfaceType::Ppp
+            | InterfaceType::Slip
+            | InterfaceType::Bridge
+    );
+    let name_virtual = is_virtual_label(&iface.name)
+        || iface.friendly_name.as_deref().is_some_and(is_virtual_label)
+        || iface.description.as_deref().is_some_and(is_virtual_label);
+    iface.is_tun() || !iface.is_physical() || type_virtual || name_virtual
+}
+
+/// Enumerate active, non-virtual physical LAN IPv4 interfaces for multicast/broadcast discovery.
+fn list_lan_discovery_targets() -> Vec<LanDiscoveryTarget> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+
+    for iface in netdev::get_interfaces() {
+        if !iface.is_up() || iface.is_loopback() || is_virtual_interface(&iface) {
+            continue;
+        }
+        for net in iface.ipv4 {
+            let ip = net.addr();
+            if !is_selectable_ipv4(ip)
+                || is_benchmark_ipv4(ip)
+                || is_cgnat_ipv4(ip)
+                || !seen.insert(ip)
+            {
+                continue;
+            }
+            targets.push(LanDiscoveryTarget {
+                ip,
+                broadcast: directed_broadcast_v4(ip, net.prefix_len()),
+            });
+        }
+    }
+
+    targets
+}
+
 /// Bind a reusable UDP discovery socket listening on `0.0.0.0:DISCOVERY_PORT`
-/// and joined to the LAN multicast group `224.0.0.167`.
+/// and joined to the LAN multicast group `224.0.0.167` on every physical LAN
+/// IPv4 interface (preventing TUN/VPN adapters from hijacking discovery).
 pub fn bind_discovery_socket() -> Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("failed to create UDP discovery socket")?;
@@ -59,14 +126,30 @@ pub fn bind_discovery_socket() -> Result<UdpSocket> {
         .with_context(|| format!("failed to bind UDP discovery socket on {bind_addr}"))?;
 
     let mcast: Ipv4Addr = DISCOVERY_MULTICAST_ADDR.parse()?;
-    let _ = socket.join_multicast_v4(&mcast, &Ipv4Addr::UNSPECIFIED);
+    let targets = list_lan_discovery_targets();
+    let mut joined_any = false;
+    for target in &targets {
+        match socket.join_multicast_v4(&mcast, &target.ip) {
+            Ok(()) => {
+                joined_any = true;
+                tracing::debug!(interface_ip = %target.ip, %mcast, "joined discovery multicast group");
+            }
+            Err(err) => {
+                tracing::debug!(interface_ip = %target.ip, ?err, "failed to join discovery multicast group");
+            }
+        }
+    }
+    if !joined_any {
+        let _ = socket.join_multicast_v4(&mcast, &Ipv4Addr::UNSPECIFIED);
+    }
 
     let std_udp: std::net::UdpSocket = socket.into();
     Ok(UdpSocket::from_std(std_udp)?)
 }
 
-/// Broadcast a `DiscoveryBeacon` to multicast, LAN broadcast, and localhost loopback
-/// (so two local instances on the same PC can also discover each other immediately).
+/// Broadcast a `DiscoveryBeacon` to multicast (explicitly per physical LAN
+/// interface), subnet directed broadcasts, limited broadcast, and localhost
+/// loopback (so two local instances on the same PC discover each other).
 pub async fn send_beacon(socket: &UdpSocket, beacon: &DiscoveryBeacon) {
     let Ok(payload) = serde_json::to_vec(beacon) else {
         return;
@@ -74,12 +157,34 @@ pub async fn send_beacon(socket: &UdpSocket, beacon: &DiscoveryBeacon) {
     let mcast: Ipv4Addr = DISCOVERY_MULTICAST_ADDR
         .parse()
         .unwrap_or(Ipv4Addr::new(224, 0, 0, 167));
-    let targets = [
-        SocketAddr::V4(SocketAddrV4::new(mcast, DISCOVERY_PORT)),
+    let mcast_target = SocketAddr::V4(SocketAddrV4::new(mcast, DISCOVERY_PORT));
+    let targets = list_lan_discovery_targets();
+    let mut sent_directed = HashSet::new();
+
+    if targets.is_empty() {
+        let _ = socket.send_to(&payload, mcast_target).await;
+    } else {
+        let sock_ref = SockRef::from(socket);
+        for target in &targets {
+            // Re-ensure membership after sleep/wake or interface reconnects.
+            let _ = sock_ref.join_multicast_v4(&mcast, &target.ip);
+            if sock_ref.set_multicast_if_v4(&target.ip).is_ok() {
+                let _ = socket.send_to(&payload, mcast_target).await;
+            }
+            if let Some(bcast) = target.broadcast {
+                if sent_directed.insert(bcast) {
+                    let bcast_target = SocketAddr::V4(SocketAddrV4::new(bcast, DISCOVERY_PORT));
+                    let _ = socket.send_to(&payload, bcast_target).await;
+                }
+            }
+        }
+    }
+
+    let fallback_targets = [
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT)),
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, DISCOVERY_PORT)),
     ];
-    for target in targets {
+    for target in fallback_targets {
         let _ = socket.send_to(&payload, target).await;
     }
 }
@@ -257,18 +362,7 @@ pub fn list_local_ipv4_options() -> Vec<LocalIpOption> {
             .unwrap_or(&iface.name)
             .to_string();
 
-        let type_virtual = matches!(
-            iface.if_type,
-            InterfaceType::Tunnel
-                | InterfaceType::ProprietaryVirtual
-                | InterfaceType::Ppp
-                | InterfaceType::Slip
-                | InterfaceType::Bridge
-        );
-        let name_virtual = is_virtual_label(&iface.name)
-            || iface.friendly_name.as_deref().is_some_and(is_virtual_label)
-            || iface.description.as_deref().is_some_and(is_virtual_label);
-        let iface_virtual = iface.is_tun() || !iface.is_physical() || type_virtual || name_virtual;
+        let iface_virtual = is_virtual_interface(&iface);
         let has_gateway = iface.gateway.is_some();
         let is_oper_up = iface.is_oper_up();
         let is_physical_type = is_physical_lan_type(iface.if_type);
@@ -389,6 +483,42 @@ mod tests {
         assert!(is_cgnat_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
         assert!(is_cgnat_ipv4(Ipv4Addr::new(100, 127, 255, 1)));
         assert!(!is_cgnat_ipv4(Ipv4Addr::new(100, 63, 255, 1)));
+    }
+
+    #[test]
+    fn computes_subnet_directed_broadcast() {
+        assert_eq!(
+            directed_broadcast_v4(Ipv4Addr::new(192, 168, 1, 143), 24),
+            Some(Ipv4Addr::new(192, 168, 1, 255))
+        );
+        assert_eq!(
+            directed_broadcast_v4(Ipv4Addr::new(10, 20, 30, 40), 16),
+            Some(Ipv4Addr::new(10, 20, 255, 255))
+        );
+        assert_eq!(
+            directed_broadcast_v4(Ipv4Addr::new(172, 16, 5, 10), 22),
+            Some(Ipv4Addr::new(172, 16, 7, 255))
+        );
+        assert_eq!(
+            directed_broadcast_v4(Ipv4Addr::new(192, 168, 1, 1), 31),
+            None
+        );
+        assert_eq!(
+            directed_broadcast_v4(Ipv4Addr::new(192, 168, 1, 1), 32),
+            None
+        );
+    }
+
+    #[test]
+    fn lan_discovery_targets_exclude_tun_and_virtual_ips() {
+        let targets = list_lan_discovery_targets();
+        for target in &targets {
+            assert!(
+                !is_benchmark_ipv4(target.ip),
+                "unexpected TUN IP {target:?}"
+            );
+            assert!(!is_cgnat_ipv4(target.ip), "unexpected CGNAT IP {target:?}");
+        }
     }
 }
 
