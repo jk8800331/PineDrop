@@ -259,6 +259,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener('paste', onWindowPaste)
   cooldownTimer = window.setInterval(() => {
     nowTick.value = Date.now()
   }, 300)
@@ -279,6 +280,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener('paste', onWindowPaste)
   if (cooldownTimer !== null) window.clearInterval(cooldownTimer)
   unlistenDrag?.()
 })
@@ -350,6 +352,16 @@ function handlePaste(e: ClipboardEvent) {
       return
     }
   }
+}
+
+// Window-level fallback so Ctrl/⌘+V still sends a screenshot when the composer is not focused.
+// The composer handles its own paste events; dialogs with text inputs keep theirs.
+function onWindowPaste(e: ClipboardEvent) {
+  if (e.target === composerInputEl.value) return
+  if (store.settingsOpen || store.toolsOpen || store.profileDialogTarget || store.editingScreenshot) {
+    return
+  }
+  handlePaste(e)
 }
 
 function triggerFilePicker() {
