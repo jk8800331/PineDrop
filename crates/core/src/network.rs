@@ -10,10 +10,10 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result};
 use lan_im_proto::{
-    decode_file_header, decode_frame, encode_file_header, encode_frame, ControlFrame,
-    DiscoveryBeacon, FileStreamHeader, RelayConfig, RelayModeConfig, ALPN_CTRL, ALPN_FILE,
-    DISCOVERY_MAGIC, DISCOVERY_MULTICAST_ADDR, DISCOVERY_PORT, MAX_CTRL_FRAME_SIZE,
-    MAX_FILE_HEADER_SIZE,
+    decode_file_header, decode_file_trailer, decode_frame, encode_file_header, encode_file_trailer,
+    encode_frame, ControlFrame, DiscoveryBeacon, FileStreamHeader, FileStreamTrailer, RelayConfig,
+    RelayModeConfig, ALPN_CTRL, ALPN_FILE, DISCOVERY_MAGIC, DISCOVERY_MULTICAST_ADDR,
+    DISCOVERY_PORT, MAX_CTRL_FRAME_SIZE, MAX_FILE_HEADER_SIZE, MAX_FILE_TRAILER_SIZE,
 };
 use netdev::interface::types::InterfaceType;
 use serde::{Deserialize, Serialize};
@@ -578,6 +578,35 @@ pub async fn read_file_header<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Fi
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await?;
     Ok(decode_file_header(&body)?)
+}
+
+/// Write a length-prefixed `FileStreamTrailer` to an async stream.
+pub async fn write_file_trailer<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    trailer: &FileStreamTrailer,
+) -> Result<()> {
+    let bytes = encode_file_trailer(trailer)?;
+    stream.write_all(&bytes).await?;
+    Ok(())
+}
+
+/// Read the `FileStreamTrailer` following a file's bytes. Senders on an older protocol
+/// finish the stream right after the data, so a clean end of stream yields `None`.
+pub async fn read_file_trailer<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> Result<Option<FileStreamTrailer>> {
+    let mut len_buf = [0u8; 4];
+    if stream.read(&mut len_buf[..1]).await? == 0 {
+        return Ok(None);
+    }
+    stream.read_exact(&mut len_buf[1..]).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FILE_TRAILER_SIZE {
+        anyhow::bail!("file trailer too large: {len}");
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).await?;
+    Ok(Some(decode_file_trailer(&body)?))
 }
 
 /// Load or generate a persistent 32-byte Ed25519 identity key for `iroh`.

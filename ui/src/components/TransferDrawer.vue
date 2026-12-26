@@ -35,6 +35,7 @@ function statusMeta(status: TransferTask['status']) {
     case 'completed':
       return { label: t('statusCompleted'), variant: 'default' as const }
     case 'offered':
+      return { label: t('statusOffered'), variant: 'warning' as const }
     case 'pending':
       return { label: t('statusPending'), variant: 'warning' as const }
     case 'cancelled':

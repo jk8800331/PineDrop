@@ -21,6 +21,16 @@ pub const MAX_CTRL_FRAME_SIZE: usize = 4 * 1024 * 1024;
 /// Maximum serialized size of a `FileStreamHeader` (64 KiB).
 pub const MAX_FILE_HEADER_SIZE: usize = 64 * 1024;
 
+/// Maximum serialized size of a `FileStreamTrailer` (64 bytes).
+pub const MAX_FILE_TRAILER_SIZE: usize = 64;
+
+/// Wire protocol revision advertised in `ControlFrame::Hello`.
+///
+/// * `1` — every digest must travel inside the `FileOffer` (peers built before stream trailers).
+/// * `2` — current: an item offered without a digest is verified via `FileStreamTrailer` instead,
+///   so large files can be offered before they are hashed.
+pub const PROTO_VERSION: u32 = 2;
+
 /// UDP multicast group & port used for zero-config LAN peer discovery.
 pub const DISCOVERY_MULTICAST_ADDR: &str = "224.0.0.167";
 pub const DISCOVERY_PORT: u16 = 45123;
@@ -162,11 +172,14 @@ pub enum TransferStatus {
 /// Frames sent over the `ALPN_CTRL` control & chat stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlFrame {
+    /// Capability handshake: the responder answers with its own `Hello`, so the sender learns
+    /// which optional protocol features the peer understands before offering a file.
     Hello {
         endpoint_id: String,
         nickname: String,
         os: DeviceOs,
         ts_ms: i64,
+        proto_version: u32,
     },
     PairRequest {
         nickname: String,
@@ -230,6 +243,13 @@ pub struct FileStreamHeader {
     pub length: u64,
 }
 
+/// Trailer written after a file's bytes in an `ALPN_FILE` stream when the `FileOffer` item
+/// carried no digest: the BLAKE3 of the *complete* file, so the receiver can still verify it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStreamTrailer {
+    pub blake3: [u8; 32],
+}
+
 /// Derive a deterministic 6-digit SAS pairing code from two EndpointIds.
 /// Both peers sort the IDs identically so both screens show the exact same code.
 pub fn derive_sas_code(id_a: &str, id_b: &str) -> String {
@@ -287,6 +307,23 @@ pub fn encode_file_header(header: &FileStreamHeader) -> Result<Vec<u8>, ProtoErr
 
 /// Decode a `FileStreamHeader` payload (without the 4-byte length prefix).
 pub fn decode_file_header(bytes: &[u8]) -> Result<FileStreamHeader, ProtoError> {
+    Ok(postcard::from_bytes(bytes)?)
+}
+
+/// Encode a `FileStreamTrailer` with a 4-byte big-endian length prefix.
+pub fn encode_file_trailer(trailer: &FileStreamTrailer) -> Result<Vec<u8>, ProtoError> {
+    let body = postcard::to_allocvec(trailer)?;
+    if body.len() > MAX_FILE_TRAILER_SIZE {
+        return Err(ProtoError::FrameTooLarge(body.len(), MAX_FILE_TRAILER_SIZE));
+    }
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&body);
+    Ok(buf)
+}
+
+/// Decode a `FileStreamTrailer` payload (without the 4-byte length prefix).
+pub fn decode_file_trailer(bytes: &[u8]) -> Result<FileStreamTrailer, ProtoError> {
     Ok(postcard::from_bytes(bytes)?)
 }
 
@@ -356,6 +393,42 @@ mod tests {
             ControlFrame::ChatText { text, .. } => assert_eq!(text, "你好 PineDrop"),
             _ => panic!("unexpected frame variant"),
         }
+    }
+
+    #[test]
+    fn hello_frame_roundtrip_carries_proto_version() {
+        let frame = ControlFrame::Hello {
+            endpoint_id: "peer-alpha".into(),
+            nickname: "Alice-Win".into(),
+            os: DeviceOs::Windows,
+            ts_ms: 1_700_000_000_000,
+            proto_version: PROTO_VERSION,
+        };
+        let encoded = encode_frame(&frame, MAX_CTRL_FRAME_SIZE).unwrap();
+        match decode_frame(&encoded[4..]).unwrap() {
+            ControlFrame::Hello {
+                proto_version,
+                nickname,
+                ..
+            } => {
+                assert_eq!(proto_version, PROTO_VERSION);
+                assert_eq!(nickname, "Alice-Win");
+            }
+            _ => panic!("unexpected frame variant"),
+        }
+    }
+
+    #[test]
+    fn file_stream_trailer_roundtrip() {
+        let trailer = FileStreamTrailer { blake3: [7u8; 32] };
+        let encoded = encode_file_trailer(&trailer).unwrap();
+        let len = u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]) as usize;
+        // The digest is a fixed-size array, so the body is exactly 32 bytes.
+        assert_eq!(len, 32);
+        assert_eq!(decode_file_trailer(&encoded[4..]).unwrap(), trailer);
+        // A truncated or oversized body must be rejected rather than read as a digest.
+        assert!(decode_file_trailer(&encoded[5..]).is_err());
+        assert!(decode_file_trailer(&[0u8; 31]).is_err());
     }
 
     #[test]
