@@ -87,6 +87,15 @@ import type {
 
 const FILE_MSG_PREFIX = '[[PINEDROP_FILE]]'
 const NUDGE_MSG_PREFIX = '[[PINEDROP_NUDGE]]'
+const THEME_STORAGE_KEY = 'pinedrop-theme'
+
+// The saved choice wins; until the user picks one the app follows the system preference.
+function detectInitialTheme(): 'light' | 'dark' {
+  if (typeof window === 'undefined') return 'light'
+  const saved = window.localStorage.getItem(THEME_STORAGE_KEY)
+  if (saved === 'light' || saved === 'dark') return saved
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
 
 export function isImageFileName(name: string): boolean {
   return /\.(png|jpe?g|gif|webp|bmp)$/i.test(name)
@@ -137,11 +146,7 @@ export const useAppStore = defineStore('app', () => {
   const ready = ref(false)
   const inTauri = ref(isTauriRuntime())
   const appVersion = ref<string | null>(null)
-  const theme = ref<'light' | 'dark'>(
-    typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
-      ? 'dark'
-      : 'light',
-  )
+  const theme = ref<'light' | 'dark'>(detectInitialTheme())
 
   const profile = ref<LocalProfile>({
     endpoint_id: '',
@@ -257,6 +262,9 @@ export const useAppStore = defineStore('app', () => {
   function applyTheme(next: 'light' | 'dark') {
     theme.value = next
     document.documentElement.classList.toggle('dark', next === 'dark')
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(THEME_STORAGE_KEY, next)
+    }
   }
 
   function toggleTheme() {
