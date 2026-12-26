@@ -8,6 +8,7 @@ import {
   ipcCaptureScreenshot,
   ipcChangeDownloadDir,
   ipcClearMessages,
+  ipcClearTransfersFromQueue,
   ipcGetAppVersion,
   ipcGetAutostartEnabled,
   ipcGetDirectConnectUri,
@@ -572,7 +573,7 @@ export const useAppStore = defineStore('app', () => {
     if (!messagesByPeer.value[peerId]) {
       const [rows, peerTransfers] = await Promise.all([
         ipcListMessages(peerId),
-        ipcListTransfers(peerId, 300),
+        ipcListTransfers(peerId, 300, true),
       ])
       for (const rec of peerTransfers) {
         transferRecordsByTaskId.value[rec.task_id] = rec
@@ -1132,10 +1133,13 @@ export const useAppStore = defineStore('app', () => {
     await ipcOpenDownloadDir()
   }
 
-  function clearCompletedTransfers() {
-    transfers.value = transfers.value.filter(
-      (tr) => tr.status !== 'completed' && tr.status !== 'cancelled' && tr.status !== 'rejected',
-    )
+  async function clearCompletedTransfers() {
+    const isFinished = (tr: TransferTask) =>
+      tr.status === 'completed' || tr.status === 'cancelled' || tr.status === 'rejected'
+    const finishedIds = transfers.value.filter(isFinished).map((tr) => tr.task_id)
+    // Persist first: otherwise the records come back on the next launch.
+    await ipcClearTransfersFromQueue(finishedIds)
+    transfers.value = transfers.value.filter((tr) => !isFinished(tr))
   }
 
   return {

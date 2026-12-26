@@ -98,6 +98,19 @@ impl LocalStore {
         )
         .execute(&self.pool)
         .await?;
+
+        // `ALTER TABLE` cannot be made idempotent with IF NOT EXISTS, so check first. Records
+        // cleared from the transfer queue keep their row: chat image previews look up
+        // `target_dir` here.
+        let cleared_column: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM pragma_table_info('transfers') WHERE name = 'cleared'")
+                .fetch_optional(&self.pool)
+                .await?;
+        if cleared_column.is_none() {
+            sqlx::query("ALTER TABLE transfers ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
@@ -348,10 +361,13 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Load transfer records. `include_cleared` is for callers that resolve chat attachments,
+    /// which must still find records the user removed from the transfer queue.
     pub async fn list_transfers(
         &self,
         peer_id: Option<&str>,
         limit: i64,
+        include_cleared: bool,
     ) -> Result<Vec<StoredTransfer>> {
         type TransferRow = (
             String,
@@ -364,29 +380,35 @@ impl LocalStore {
             Option<String>,
             i64,
         );
+        let cleared_filter = if include_cleared {
+            ""
+        } else {
+            "AND cleared = 0"
+        };
         let rows: Vec<TransferRow> = if let Some(pid) = peer_id {
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 r#"
                 SELECT task_id, peer_id, direction, total_bytes, bytes_done, status, items_json, target_dir, updated_at_ms
                 FROM transfers
-                WHERE peer_id = ?1
+                WHERE peer_id = ?1 {cleared_filter}
                 ORDER BY updated_at_ms DESC
                 LIMIT ?2
-                "#,
-            )
+                "#
+            ))
             .bind(pid)
             .bind(limit)
             .fetch_all(&self.pool)
             .await?
         } else {
-            sqlx::query_as(
+            sqlx::query_as(&format!(
                 r#"
                 SELECT task_id, peer_id, direction, total_bytes, bytes_done, status, items_json, target_dir, updated_at_ms
                 FROM transfers
+                WHERE 1 = 1 {cleared_filter}
                 ORDER BY updated_at_ms DESC
                 LIMIT ?1
-                "#,
-            )
+                "#
+            ))
             .bind(limit)
             .fetch_all(&self.pool)
             .await?
@@ -440,6 +462,24 @@ impl LocalStore {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected())
+    }
+
+    /// Hide finished records from the transfer queue without deleting them. Returns how many
+    /// rows changed, so a record that is still running (or unknown) is left untouched.
+    pub async fn mark_transfers_cleared(&self, task_ids: &[String]) -> Result<u64> {
+        let mut changed = 0u64;
+        for task_id in task_ids {
+            let done = sqlx::query(
+                "UPDATE transfers SET cleared = 1
+                 WHERE task_id = ?1 AND cleared = 0
+                 AND status IN ('completed', 'cancelled', 'rejected')",
+            )
+            .bind(task_id)
+            .execute(&self.pool)
+            .await?;
+            changed += done.rows_affected();
+        }
+        Ok(changed)
     }
 
     pub async fn is_known_transfer_path(&self, path: &str) -> Result<bool> {

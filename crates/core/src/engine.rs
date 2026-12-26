@@ -11,7 +11,7 @@ use lan_im_proto::{
     ALPN_CTRL, ALPN_FILE, DEFAULT_CHUNK_SIZE, DISCOVERY_MAGIC, PROTO_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
@@ -39,6 +39,95 @@ const UPFRONT_HASH_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const UPFRONT_HASH_BUDGET: Duration = Duration::from_millis(200);
 /// Peers on an older protocol cannot decode a `Hello` and never answer; don't wait on them long.
 const PROTO_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+/// Chunks buffered between disk I/O and the QUIC stream on each side of a transfer.
+const FILE_IO_QUEUE_DEPTH: usize = 4;
+
+/// Smoothed instantaneous throughput for progress events.
+///
+/// Reports the rate since the previous sample instead of a lifetime average, which understates a
+/// transfer that spent time waiting for the peer to accept or for a resume hash to finish.
+struct SpeedMeter {
+    last_bytes: u64,
+    last_at: Instant,
+    smoothed_bps: f64,
+}
+
+impl SpeedMeter {
+    fn new(bytes_done: u64) -> Self {
+        Self {
+            last_bytes: bytes_done,
+            last_at: Instant::now(),
+            smoothed_bps: 0.0,
+        }
+    }
+
+    /// Folds the bytes moved since the last call into the smoothed rate, in bytes per second.
+    fn sample(&mut self, bytes_done: u64) -> u64 {
+        let now = Instant::now();
+        let secs = now.duration_since(self.last_at).as_secs_f64();
+        self.last_bytes = bytes_done;
+        self.last_at = now;
+        if secs < 0.001 {
+            return self.smoothed_bps as u64;
+        }
+        let bps = bytes_done.saturating_sub(self.last_bytes) as f64 / secs;
+        self.smoothed_bps = 0.6 * bps + 0.4 * self.smoothed_bps;
+        self.smoothed_bps as u64
+    }
+}
+
+/// Reads `len` bytes of `path` starting at `offset` in chunks and hands each to `out`, so the
+/// caller can stream a chunk while the next one is still being read. An empty buffer means EOF
+/// came before `len` bytes. Returns early once the caller stops receiving.
+fn read_ahead(
+    path: PathBuf,
+    offset: u64,
+    len: u64,
+    out: tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek};
+
+    let mut file = std::fs::File::open(&path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut left = len;
+    while left > 0 {
+        let mut buf = vec![0u8; left.min(DEFAULT_CHUNK_SIZE as u64) as usize];
+        let mut fill = 0usize;
+        while fill < buf.len() {
+            let n = file.read(&mut buf[fill..])?;
+            if n == 0 {
+                break;
+            }
+            fill += n;
+        }
+        buf.truncate(fill);
+        if out.blocking_send(Ok(buf)).is_err() || fill == 0 {
+            return Ok(());
+        }
+        left -= fill as u64;
+    }
+    Ok(())
+}
+
+/// Writes chunks from `inp` to the `.part` file at `offset` as they arrive. Ends when the sender
+/// side drops `inp`; a disk error ends the channel, which the network side surfaces.
+fn write_behind(
+    part_path: PathBuf,
+    offset: u64,
+    mut inp: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&part_path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    while let Some(chunk) = inp.blocking_recv() {
+        file.write_all(&chunk)?;
+    }
+    Ok(())
+}
 
 /// Throttled (~100 ms) progress snapshot pushed to the UI via Tauri Channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,12 +399,21 @@ impl CoreEngine {
         self.store.clear_messages(peer_id).await
     }
 
+    /// `include_cleared` keeps records the user removed from the transfer queue, for callers
+    /// that resolve chat attachments.
     pub async fn list_transfers(
         &self,
         peer_id: Option<&str>,
         limit: i64,
+        include_cleared: bool,
     ) -> Result<Vec<StoredTransfer>> {
-        self.store.list_transfers(peer_id, limit).await
+        self.store
+            .list_transfers(peer_id, limit, include_cleared)
+            .await
+    }
+
+    pub async fn clear_transfers_from_queue(&self, task_ids: &[String]) -> Result<u64> {
+        self.store.mark_transfers_cleared(task_ids).await
     }
 
     /// Check whether a local path is safe to read as an inline image preview thumbnail.
@@ -1076,7 +1174,6 @@ impl CoreEngine {
             .context("peer address unavailable")?;
         let file_name = transfer_label(&entry.items);
         let mut bytes_done = resume_offsets.iter().sum::<u64>();
-        let started = Instant::now();
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
 
         for (idx, (item, path)) in entry.items.iter().zip(entry.local_paths.iter()).enumerate() {
@@ -1107,9 +1204,10 @@ impl CoreEngine {
             let mut hasher = item.blake3.is_none().then(blake3::Hasher::new);
             let mut file = tokio::fs::File::open(path).await?;
             let mut prefix_left = hasher.as_ref().map(|_| offset).unwrap_or(0);
-            let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+            let mut speed = SpeedMeter::new(bytes_done);
             while prefix_left > 0 {
-                let to_read = (prefix_left as usize).min(buf.len());
+                let to_read = (prefix_left as usize).min(DEFAULT_CHUNK_SIZE);
+                let mut buf = vec![0u8; to_read];
                 let n = file.read(&mut buf[..to_read]).await?;
                 if n == 0 {
                     break;
@@ -1119,7 +1217,16 @@ impl CoreEngine {
                 }
                 prefix_left -= n as u64;
             }
-            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            drop(file);
+
+            // Chunks are read on a blocking thread ahead of the network send, so the stream
+            // never idles while the next chunk comes off disk. Dropping `read_rx` stops the reader.
+            let (read_tx, mut read_rx) =
+                tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(FILE_IO_QUEUE_DEPTH);
+            let read_path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = read_ahead(read_path, offset, remaining, read_tx);
+            });
             let mut sent_for_file = 0u64;
             let file_started = Instant::now();
 
@@ -1141,17 +1248,19 @@ impl CoreEngine {
                     }
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
-                let to_read = ((remaining - sent_for_file) as usize).min(buf.len());
-                let n = file.read(&mut buf[..to_read]).await?;
-                if n == 0 {
-                    break;
-                }
+                let chunk = match read_rx.recv().await {
+                    Some(Ok(chunk)) if !chunk.is_empty() => chunk,
+                    // A short read means EOF before `remaining` bytes; the receiver rejects it.
+                    Some(Ok(_)) | None => break,
+                    Some(Err(err)) => return Err(err.into()),
+                };
+                let n = chunk.len() as u64;
                 if let Some(hasher) = hasher.as_mut() {
-                    hasher.update(&buf[..n]);
+                    hasher.update(&chunk);
                 }
-                send.write_all(&buf[..n]).await?;
-                sent_for_file += n as u64;
-                bytes_done += n as u64;
+                send.write_all(&chunk).await?;
+                sent_for_file += n;
+                bytes_done += n;
 
                 // Optional bandwidth limit pacing (MiB/s, 0 = unlimited).
                 let limit_mbps = self.config.read().await.bandwidth_limit_mbps;
@@ -1165,7 +1274,6 @@ impl CoreEngine {
                 }
 
                 if last_emit.elapsed() >= PROGRESS_THROTTLE {
-                    let secs = started.elapsed().as_secs_f64().max(0.001);
                     let _ = self
                         .events
                         .send(CoreEvent::TransferProgress(TransferProgress {
@@ -1175,7 +1283,7 @@ impl CoreEngine {
                             direction: "send".to_string(),
                             bytes_done,
                             total_bytes: entry.total_bytes,
-                            speed_bps: (bytes_done as f64 / secs) as u64,
+                            speed_bps: speed.sample(bytes_done),
                             status: TransferStatus::Transferring,
                             saved_path: entry
                                 .local_paths
@@ -1261,12 +1369,12 @@ impl CoreEngine {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&part_path)
-            .await?;
-        file.seek(std::io::SeekFrom::Start(header.offset)).await?;
+        // Network reads and disk writes overlap: chunks are handed to a blocking writer while the
+        // next ones keep coming off the stream.
+        let (write_tx, write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(FILE_IO_QUEUE_DEPTH);
+        let writer_path = part_path.clone();
+        let writer =
+            tokio::task::spawn_blocking(move || write_behind(writer_path, header.offset, write_rx));
 
         let file_name = transfer_label(&entry.items);
         let prev_bytes: u64 = entry.items[..header.file_index as usize]
@@ -1275,21 +1383,31 @@ impl CoreEngine {
             .sum();
         let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
         let mut received = 0u64;
-        let started = Instant::now();
+        let mut speed = SpeedMeter::new(header.offset);
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
 
         let stream_read = async {
             while received < header.length {
-                let to_read = ((header.length - received) as usize).min(buf.len());
-                let n = recv.read(&mut buf[..to_read]).await?.unwrap_or(0);
-                if n == 0 {
+                // Fill a whole chunk before handing it off so the writer sees few large writes
+                // rather than one per QUIC packet.
+                let want = ((header.length - received) as usize).min(buf.len());
+                let mut fill = 0usize;
+                while fill < want {
+                    let n = recv.read(&mut buf[fill..want]).await?.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    fill += n;
+                }
+                if fill == 0 {
                     break;
                 }
-                file.write_all(&buf[..n]).await?;
-                received += n as u64;
+                if write_tx.send(buf[..fill].to_vec()).await.is_err() {
+                    anyhow::bail!("disk writer stopped for {}", part_path.display());
+                }
+                received += fill as u64;
 
                 if last_emit.elapsed() >= PROGRESS_THROTTLE {
-                    let secs = started.elapsed().as_secs_f64().max(0.001);
                     let bytes_done = prev_bytes + header.offset + received;
                     let _ = self
                         .events
@@ -1300,7 +1418,7 @@ impl CoreEngine {
                             direction: "receive".to_string(),
                             bytes_done,
                             total_bytes: entry.total_bytes,
-                            speed_bps: (received as f64 / secs) as u64,
+                            speed_bps: speed.sample(bytes_done),
                             status: TransferStatus::Transferring,
                             saved_path: None,
                         }));
@@ -1313,9 +1431,21 @@ impl CoreEngine {
         }
         .await;
 
+        // Let the writer drain what was queued before anything verifies or resumes from the
+        // `.part` file; a disk failure is reported like a broken stream.
+        drop(write_tx);
+        let writer_error = match writer.await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(anyhow::Error::new(err).context("cannot write incoming file")),
+            Err(join) => Some(anyhow::anyhow!("disk writer panicked: {join}")),
+        };
+
         // A stream that broke off early must never be finalized as a complete file.
         let trailer = match stream_read {
-            Ok(trailer) if received >= header.length => trailer,
+            Ok(trailer) if received >= header.length => match writer_error {
+                Some(err) => return Err(err),
+                None => trailer,
+            },
             outcome => {
                 self.fail_incoming_stream(
                     &header.task_id,
@@ -1334,8 +1464,6 @@ impl CoreEngine {
                 };
             }
         };
-        file.flush().await?;
-        drop(file);
 
         // Verify BLAKE3 checksum before atomic rename: the stream trailer when the offer had
         // no digest, otherwise the digest carried by the offer itself.

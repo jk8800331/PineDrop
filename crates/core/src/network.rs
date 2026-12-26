@@ -636,6 +636,30 @@ pub struct IrohNode {
     pub relay: RelayConfig,
 }
 
+/// QUIC flow-control windows sized for LAN bulk transfer.
+///
+/// The stock defaults assume a 100 ms RTT / 12.5 MB/s path and cap a single stream at 1.25 MiB in
+/// flight. File bytes travel on one stream per file, so on a jittery Wi-Fi path that window caps a
+/// transfer well below the link rate (measured 99 MB/s over a 144 MB/s path; 4 MiB reaches 137+).
+///
+/// Do not raise the stream window much further. `noq` keeps at most 1024 non-contiguous spans per
+/// stream (a fixed limit, not configurable) and kills the connection with "too many gaps in stream
+/// buffer" beyond that. A wider window lets more out-of-order data pile up after packet loss;
+/// 8 and 16 MiB both dropped the connection on the same path where 4 MiB held.
+#[cfg(feature = "iroh-net")]
+fn transport_config() -> iroh::endpoint::QuicTransportConfig {
+    use iroh::endpoint::{QuicTransportConfig, VarInt};
+
+    const STREAM_WINDOW_MIB: u32 = 4;
+    const CONNECTION_WINDOW_MIB: u32 = 16;
+
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW_MIB * 1024 * 1024))
+        .receive_window(VarInt::from_u32(CONNECTION_WINDOW_MIB * 1024 * 1024))
+        .send_window((4 * STREAM_WINDOW_MIB as u64) * 1024 * 1024)
+        .build()
+}
+
 #[cfg(feature = "iroh-net")]
 impl IrohNode {
     pub async fn bind(data_dir: &Path, relay: RelayConfig) -> Result<Self> {
@@ -657,6 +681,7 @@ impl IrohNode {
         };
 
         let endpoint = Endpoint::builder(presets::Minimal)
+            .transport_config(transport_config())
             .secret_key(secret_key)
             .relay_mode(relay_mode)
             .alpns(vec![ALPN_CTRL.to_vec(), ALPN_FILE.to_vec()])
