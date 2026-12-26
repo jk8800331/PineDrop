@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lan_im_core::{
     config::AppConfig,
-    engine::{CoreEngine, CoreEvent, TransferProgress},
+    engine::{next_event, CoreEngine, CoreEvent, TransferProgress},
     network::list_local_ipv4_options,
     pairing::PairingChallenge,
     store::{StoredMessage, StoredTransfer},
@@ -47,6 +47,12 @@ struct AppState {
 #[tauri::command]
 async fn get_profile(state: State<'_, AppState>) -> Result<LocalProfile, String> {
     Ok(state.engine.get_profile().await)
+}
+
+/// App version declared in `tauri.conf.json` (the one installers and the OS report).
+#[tauri::command]
+async fn get_app_version(app: AppHandle) -> Result<String, String> {
+    Ok(app.package_info().version.to_string())
 }
 
 #[tauri::command]
@@ -601,7 +607,7 @@ async fn subscribe_transfer_progress(
 ) -> Result<(), String> {
     let mut rx = state.engine.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(event) = rx.recv().await {
+        while let Some(event) = next_event(&mut rx).await {
             if let CoreEvent::TransferProgress(progress) = event {
                 if on_progress.send(progress).is_err() {
                     break;
@@ -839,7 +845,7 @@ fn maybe_notify(app: &AppHandle, title: &str, body: &str, always: bool) {
 fn spawn_event_bridge(app: AppHandle, engine: CoreEngine) {
     let mut rx = engine.subscribe();
     tauri::async_runtime::spawn(async move {
-        while let Ok(event) = rx.recv().await {
+        while let Some(event) = next_event(&mut rx).await {
             if matches!(event, CoreEvent::TransferProgress(_)) {
                 continue;
             }
@@ -996,6 +1002,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_profile,
+            get_app_version,
             update_nickname,
             update_presence,
             list_peers,

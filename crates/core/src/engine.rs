@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use lan_im_proto::{
     derive_sas_code, short_fingerprint, AckStatus, ControlFrame, DiscoveryBeacon, FileOfferItem,
-    FileStreamHeader, PeerInfo, TransferStatus, TrustState, UserPresence, ALPN_CTRL, ALPN_FILE,
-    DEFAULT_CHUNK_SIZE, DISCOVERY_MAGIC,
+    FileStreamHeader, FileStreamTrailer, PeerInfo, TransferStatus, TrustState, UserPresence,
+    ALPN_CTRL, ALPN_FILE, DEFAULT_CHUNK_SIZE, DISCOVERY_MAGIC, PROTO_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -18,7 +18,8 @@ use uuid::Uuid;
 use crate::config::{current_os, AppConfig, LocalProfile, UserPreferences};
 use crate::network::{
     bind_discovery_socket, detect_local_ipv4, parse_beacon, read_ctrl_frame, read_file_header,
-    send_beacon, send_beacon_to, write_ctrl_frame, write_file_header, IrohNode,
+    read_file_trailer, send_beacon, send_beacon_to, write_ctrl_frame, write_file_header,
+    write_file_trailer, IrohNode,
 };
 use crate::pairing::PairingChallenge;
 use crate::store::{LocalStore, StoredMessage, StoredTransfer};
@@ -30,6 +31,13 @@ use crate::transfer::{
 const PEER_OFFLINE_TIMEOUT_MS: i64 = 12_000;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(100);
 const NUDGE_COOLDOWN_MS: i64 = 3_000;
+/// Payloads up to this size are still hashed before the `FileOffer` so BLAKE3 instant-send
+/// deduplication keeps working; anything larger is offered right away and hashed while streaming.
+const UPFRONT_HASH_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Wall-clock cap on the pre-offer hashing pass (guards folders full of tiny files).
+const UPFRONT_HASH_BUDGET: Duration = Duration::from_millis(200);
+/// Peers on an older protocol cannot decode a `Hello` and never answer; don't wait on them long.
+const PROTO_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
 /// Throttled (~100 ms) progress snapshot pushed to the UI via Tauri Channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -897,7 +905,19 @@ impl CoreEngine {
                 }
                 Ok(None)
             }
-            ControlFrame::Hello { .. } => Ok(None),
+            ControlFrame::Hello { .. } => Ok(Some(self.hello_frame().await)),
+        }
+    }
+
+    /// `Hello` announcing this device and the protocol revision it speaks.
+    async fn hello_frame(&self) -> ControlFrame {
+        let profile = self.profile.read().await.clone();
+        ControlFrame::Hello {
+            endpoint_id: profile.endpoint_id,
+            nickname: profile.nickname,
+            os: profile.os,
+            ts_ms: now_epoch_ms(),
+            proto_version: PROTO_VERSION,
         }
     }
 
@@ -906,7 +926,12 @@ impl CoreEngine {
         peer_id: &str,
         frame: &ControlFrame,
     ) -> Result<Option<ControlFrame>> {
-        let expect_reply = matches!(frame, ControlFrame::ChatText { .. });
+        let (expect_reply, reply_timeout) = match frame {
+            // Only wait for a reply frame when the protocol expects one (ChatAck, Hello).
+            ControlFrame::ChatText { .. } => (true, Duration::from_secs(5)),
+            ControlFrame::Hello { .. } => (true, PROTO_PROBE_TIMEOUT),
+            _ => (false, Duration::from_millis(80)),
+        };
         let addr = *self
             .peer_addrs
             .read()
@@ -920,17 +945,96 @@ impl CoreEngine {
 
         // Only wait for a reply frame when the protocol expects one (e.g. ChatAck).
         let res = if expect_reply {
-            match tokio::time::timeout(Duration::from_secs(5), read_ctrl_frame(&mut recv)).await {
+            match tokio::time::timeout(reply_timeout, read_ctrl_frame(&mut recv)).await {
                 Ok(Ok(resp)) => Ok(Some(resp)),
                 _ => Ok(None),
             }
         } else {
             // Brief grace wait so the receiver drains the frame before CONNECTION_CLOSE.
-            let _ = tokio::time::timeout(Duration::from_millis(80), conn.closed()).await;
+            let _ = tokio::time::timeout(reply_timeout, conn.closed()).await;
             Ok(None)
         };
         conn.close(0u32.into(), b"done");
         res
+    }
+
+    /// Mark an outgoing transfer that never reached the peer as failed (store + UI event).
+    async fn mark_outgoing_failed(
+        &self,
+        task_id: &str,
+        peer_id: &str,
+        file_name: &str,
+        total_bytes: u64,
+        saved_path: Option<String>,
+    ) {
+        let _ = self
+            .store
+            .update_transfer_state(
+                task_id,
+                TransferStatus::Failed,
+                Some(0),
+                saved_path.as_deref(),
+                now_epoch_ms(),
+            )
+            .await;
+        let _ = self
+            .events
+            .send(CoreEvent::TransferProgress(TransferProgress {
+                task_id: task_id.to_string(),
+                peer_id: peer_id.to_string(),
+                file_name: file_name.to_string(),
+                direction: "send".to_string(),
+                bytes_done: 0,
+                total_bytes,
+                speed_bps: 0,
+                status: TransferStatus::Failed,
+                saved_path,
+            }));
+    }
+
+    /// Report a broken incoming file stream unless the task already reached a terminal state
+    /// (e.g. the sender's `FileCancel` arrived first), so the UI never stalls on "transferring".
+    async fn fail_incoming_stream(
+        &self,
+        task_id: &str,
+        peer_id: &str,
+        file_name: &str,
+        total_bytes: u64,
+        bytes_done: u64,
+    ) {
+        let already_terminal = self
+            .transfers
+            .read()
+            .await
+            .get(task_id)
+            .map(|t| t.cancelled)
+            .unwrap_or(true);
+        if already_terminal {
+            return;
+        }
+        let _ = self
+            .store
+            .update_transfer_state(
+                task_id,
+                TransferStatus::Failed,
+                Some(bytes_done),
+                None,
+                now_epoch_ms(),
+            )
+            .await;
+        let _ = self
+            .events
+            .send(CoreEvent::TransferProgress(TransferProgress {
+                task_id: task_id.to_string(),
+                peer_id: peer_id.to_string(),
+                file_name: file_name.to_string(),
+                direction: "receive".to_string(),
+                bytes_done,
+                total_bytes,
+                speed_bps: 0,
+                status: TransferStatus::Failed,
+                saved_path: None,
+            }));
     }
 
     async fn stream_outgoing_transfer(
@@ -978,9 +1082,25 @@ impl CoreEngine {
             )
             .await?;
 
+            // Items offered without a digest are BLAKE3-hashed while streaming; the digest
+            // follows the bytes as the stream trailer. On resume, the prefix already on the
+            // receiver's disk is folded in first so the trailer always covers the whole file.
+            let mut hasher = item.blake3.is_none().then(blake3::Hasher::new);
             let mut file = tokio::fs::File::open(path).await?;
-            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            let mut prefix_left = hasher.as_ref().map(|_| offset).unwrap_or(0);
             let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+            while prefix_left > 0 {
+                let to_read = (prefix_left as usize).min(buf.len());
+                let n = file.read(&mut buf[..to_read]).await?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(hasher) = hasher.as_mut() {
+                    hasher.update(&buf[..n]);
+                }
+                prefix_left -= n as u64;
+            }
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
             let mut sent_for_file = 0u64;
             let file_started = Instant::now();
 
@@ -1006,6 +1126,9 @@ impl CoreEngine {
                 let n = file.read(&mut buf[..to_read]).await?;
                 if n == 0 {
                     break;
+                }
+                if let Some(hasher) = hasher.as_mut() {
+                    hasher.update(&buf[..n]);
                 }
                 send.write_all(&buf[..n]).await?;
                 sent_for_file += n as u64;
@@ -1042,6 +1165,15 @@ impl CoreEngine {
                         }));
                     last_emit = Instant::now();
                 }
+            }
+            if let Some(hasher) = hasher.as_ref() {
+                write_file_trailer(
+                    &mut send,
+                    &FileStreamTrailer {
+                        blake3: *hasher.finalize().as_bytes(),
+                    },
+                )
+                .await?;
             }
             let _ = send.finish();
             let mut ack = [0u8; 2];
@@ -1127,64 +1259,92 @@ impl CoreEngine {
         let started = Instant::now();
         let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
 
-        while received < header.length {
-            let to_read = ((header.length - received) as usize).min(buf.len());
-            let n = recv.read(&mut buf[..to_read]).await?.unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n]).await?;
-            received += n as u64;
+        let stream_read = async {
+            while received < header.length {
+                let to_read = ((header.length - received) as usize).min(buf.len());
+                let n = recv.read(&mut buf[..to_read]).await?.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).await?;
+                received += n as u64;
 
-            if last_emit.elapsed() >= PROGRESS_THROTTLE {
-                let secs = started.elapsed().as_secs_f64().max(0.001);
-                let bytes_done = prev_bytes + header.offset + received;
-                let _ = self
-                    .events
-                    .send(CoreEvent::TransferProgress(TransferProgress {
-                        task_id: header.task_id.clone(),
-                        peer_id: remote_id.to_string(),
-                        file_name: file_name.clone(),
-                        direction: "receive".to_string(),
-                        bytes_done,
-                        total_bytes: entry.total_bytes,
-                        speed_bps: (received as f64 / secs) as u64,
-                        status: TransferStatus::Transferring,
-                        saved_path: None,
-                    }));
-                last_emit = Instant::now();
+                if last_emit.elapsed() >= PROGRESS_THROTTLE {
+                    let secs = started.elapsed().as_secs_f64().max(0.001);
+                    let bytes_done = prev_bytes + header.offset + received;
+                    let _ = self
+                        .events
+                        .send(CoreEvent::TransferProgress(TransferProgress {
+                            task_id: header.task_id.clone(),
+                            peer_id: remote_id.to_string(),
+                            file_name: file_name.clone(),
+                            direction: "receive".to_string(),
+                            bytes_done,
+                            total_bytes: entry.total_bytes,
+                            speed_bps: (received as f64 / secs) as u64,
+                            status: TransferStatus::Transferring,
+                            saved_path: None,
+                        }));
+                    last_emit = Instant::now();
+                }
             }
+            // Senders on the current protocol append the digest when the offer carried none;
+            // older senders finish the stream right after the file bytes.
+            read_file_trailer(recv).await
         }
+        .await;
+
+        // A stream that broke off early must never be finalized as a complete file.
+        let trailer = match stream_read {
+            Ok(trailer) if received >= header.length => trailer,
+            outcome => {
+                self.fail_incoming_stream(
+                    &header.task_id,
+                    remote_id,
+                    &file_name,
+                    entry.total_bytes,
+                    header.offset + received,
+                )
+                .await;
+                return match outcome {
+                    Err(err) => Err(err),
+                    Ok(_) => Err(anyhow::anyhow!(
+                        "file stream for {} ended early",
+                        item.rel_path
+                    )),
+                };
+            }
+        };
         file.flush().await?;
         drop(file);
 
-        // Verify BLAKE3 checksum before atomic rename.
-        if let Some(expected) = item.blake3 {
-            let actual = hash_file_blake3(&part_path).await?;
-            if actual != expected {
-                let _ = self
-                    .store
-                    .update_transfer_state(
+        // Verify BLAKE3 checksum before atomic rename: the stream trailer when the offer had
+        // no digest, otherwise the digest carried by the offer itself.
+        let digest = trailer.map(|t| t.blake3).or(item.blake3);
+        if let Some(expected) = digest {
+            let verified = match hash_file_blake3(&part_path).await {
+                Ok(actual) => actual == expected,
+                Err(err) => {
+                    self.fail_incoming_stream(
                         &header.task_id,
-                        TransferStatus::Failed,
-                        Some(header.offset + received),
-                        None,
-                        now_epoch_ms(),
+                        remote_id,
+                        &file_name,
+                        entry.total_bytes,
+                        header.offset + received,
                     )
                     .await;
-                let _ = self
-                    .events
-                    .send(CoreEvent::TransferProgress(TransferProgress {
-                        task_id: header.task_id,
-                        peer_id: remote_id.to_string(),
-                        file_name,
-                        direction: "receive".to_string(),
-                        bytes_done: header.offset + received,
-                        total_bytes: entry.total_bytes,
-                        speed_bps: 0,
-                        status: TransferStatus::Failed,
-                        saved_path: None,
-                    }));
+                    return Err(err);
+                }
+            };
+            if !verified {
+                self.fail_incoming_stream(
+                    &header.task_id,
+                    remote_id,
+                    &file_name,
+                    entry.total_bytes,
+                    header.offset + received,
+                )
+                .await;
                 anyhow::bail!("BLAKE3 verification failed for {}", item.rel_path);
             }
         }
@@ -1192,7 +1352,7 @@ impl CoreEngine {
         tokio::fs::rename(&part_path, &target).await?;
 
         // Index completed file by BLAKE3 for future instant-send deduplication.
-        if let Some(digest) = item.blake3 {
+        if let Some(digest) = digest {
             let hex = blake3::Hash::from(digest).to_hex().to_string();
             let _ = self
                 .store
@@ -1776,6 +1936,12 @@ impl CoreEngine {
         Ok(msg)
     }
 
+    /// Offer files or folders to a LAN peer and return once the offer is on the wire.
+    ///
+    /// Small payloads are hashed before the offer so BLAKE3 instant-send deduplication still
+    /// works; large ones are offered immediately and hashed while streaming (digest sent as the
+    /// stream trailer). Peers on an older protocol cannot read the trailer, so for them every
+    /// file is hashed up front exactly as before.
     pub async fn send_files(&self, peer_id: &str, paths: Vec<PathBuf>) -> Result<TransferProgress> {
         let expanded = collect_transfer_paths(&paths).await?;
         if expanded.is_empty() {
@@ -1796,7 +1962,7 @@ impl CoreEngine {
             .first()
             .map(|(p, _, _)| p.to_string_lossy().to_string());
 
-        // Emit immediate progress so even multi-GB files appear in the UI instantly while hashing.
+        // Emit immediate progress so even multi-GB files appear in the UI right away.
         let initial_progress = TransferProgress {
             task_id: task_id.clone(),
             peer_id: peer_id.to_string(),
@@ -1842,14 +2008,58 @@ impl CoreEngine {
             .events
             .send(CoreEvent::MessageReceived(outgoing_file_msg));
 
+        // Peers on an older protocol need every digest inside the offer and cannot read the
+        // stream trailer, so for them keep hashing everything before the offer.
+        let modern_peer = match self
+            .send_ctrl_frame(peer_id, &self.hello_frame().await)
+            .await
+        {
+            Ok(Some(ControlFrame::Hello { proto_version, .. })) => proto_version >= PROTO_VERSION,
+            Ok(_) => false,
+            Err(err) => {
+                self.mark_outgoing_failed(
+                    &task_id,
+                    peer_id,
+                    &file_name,
+                    total_bytes,
+                    first_path.clone(),
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        let hash_started = Instant::now();
+        let mut hashed_bytes = 0u64;
         let mut items = Vec::with_capacity(expanded.len());
         let mut local_paths = Vec::with_capacity(expanded.len());
         for (path, rel_path, size) in expanded {
-            let digest = hash_file_blake3(&path).await?;
+            let digest = if modern_peer
+                && !within_upfront_hash_budget(hashed_bytes, size, hash_started.elapsed())
+            {
+                // Offered right away; hashed while streaming, digest sent as the stream trailer.
+                None
+            } else {
+                hashed_bytes += size;
+                match hash_file_blake3(&path).await {
+                    Ok(digest) => Some(digest),
+                    Err(err) => {
+                        self.mark_outgoing_failed(
+                            &task_id,
+                            peer_id,
+                            &file_name,
+                            total_bytes,
+                            first_path.clone(),
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
+            };
             items.push(FileOfferItem {
                 rel_path,
                 size,
-                blake3: Some(digest),
+                blake3: digest,
             });
             local_paths.push(path);
         }
@@ -1880,29 +2090,8 @@ impl CoreEngine {
             )
             .await
         {
-            let _ = self
-                .store
-                .update_transfer_state(
-                    &task_id,
-                    TransferStatus::Failed,
-                    Some(0),
-                    first_path.as_deref(),
-                    now_epoch_ms(),
-                )
+            self.mark_outgoing_failed(&task_id, peer_id, &file_name, total_bytes, first_path)
                 .await;
-            let _ = self
-                .events
-                .send(CoreEvent::TransferProgress(TransferProgress {
-                    task_id,
-                    peer_id: peer_id.to_string(),
-                    file_name,
-                    direction: "send".to_string(),
-                    bytes_done: 0,
-                    total_bytes,
-                    speed_bps: 0,
-                    status: TransferStatus::Failed,
-                    saved_path: first_path,
-                }));
             return Err(err);
         }
 
@@ -2118,4 +2307,82 @@ pub fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Whether the next file should still be hashed before the offer: only while that stays
+/// instant. Past the budget the file is offered right away and hashed while streaming instead.
+fn within_upfront_hash_budget(hashed_bytes: u64, next_size: u64, elapsed: Duration) -> bool {
+    hashed_bytes.saturating_add(next_size) <= UPFRONT_HASH_MAX_BYTES
+        && elapsed < UPFRONT_HASH_BUDGET
+}
+
+/// Next engine event for a bridge/CLI consumer of the broadcast channel. A consumer that fell
+/// behind gets `Lagged` once but stays usable, so skip it instead of ending the stream.
+pub async fn next_event(rx: &mut broadcast::Receiver<CoreEvent>) -> Option<CoreEvent> {
+    loop {
+        match rx.recv().await {
+            Ok(event) => return Some(event),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    skipped,
+                    "core event receiver lagged behind; missed events skipped"
+                );
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn offline_peer(rx: &mut broadcast::Receiver<CoreEvent>) -> Option<String> {
+        match next_event(rx).await {
+            Some(CoreEvent::PeerOffline { endpoint_id }) => Some(endpoint_id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn upfront_hash_budget_keeps_small_payloads_instant() {
+        let mib: u64 = 1024 * 1024;
+        assert!(within_upfront_hash_budget(0, 8 * mib, Duration::ZERO));
+        assert!(within_upfront_hash_budget(
+            UPFRONT_HASH_MAX_BYTES - 1,
+            1,
+            Duration::ZERO
+        ));
+        // A file past the cap, a running total past the cap, or a slow pass: offer it now.
+        assert!(!within_upfront_hash_budget(
+            0,
+            UPFRONT_HASH_MAX_BYTES + 1,
+            Duration::ZERO
+        ));
+        assert!(!within_upfront_hash_budget(
+            UPFRONT_HASH_MAX_BYTES,
+            1,
+            Duration::ZERO
+        ));
+        assert!(!within_upfront_hash_budget(0, 1, UPFRONT_HASH_BUDGET));
+    }
+
+    #[tokio::test]
+    async fn next_event_skips_lag_and_ends_only_when_closed() {
+        let (tx, mut rx) = broadcast::channel(2);
+        for name in ["a", "b", "c", "d", "e"] {
+            let _ = tx.send(CoreEvent::PeerOffline {
+                endpoint_id: name.to_string(),
+            });
+        }
+        // The receiver only kept the newest two events; it must keep working rather than end.
+        assert_eq!(offline_peer(&mut rx).await.as_deref(), Some("d"));
+        assert_eq!(offline_peer(&mut rx).await.as_deref(), Some("e"));
+        let _ = tx.send(CoreEvent::PeerOffline {
+            endpoint_id: "fresh".into(),
+        });
+        assert_eq!(offline_peer(&mut rx).await.as_deref(), Some("fresh"));
+        drop(tx);
+        assert!(next_event(&mut rx).await.is_none());
+    }
 }

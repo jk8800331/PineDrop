@@ -540,13 +540,23 @@ async function save() {
         </div>
       </div>
 
-      <div class="mt-5 flex justify-end gap-2">
-        <Button variant="outline" @click="store.settingsOpen = false">
-          {{ feedback?.type === 'ok' ? t('close') : t('cancel') }}
-        </Button>
-        <Button :disabled="saving" @click="save">
-          {{ saving ? t('saving') : dirChanged && migrateExisting ? t('saveAndMigrate') : t('save') }}
-        </Button>
+      <div class="mt-5 flex items-center justify-between gap-2">
+        <span
+          v-if="store.appVersion"
+          class="min-w-0 truncate font-mono text-[11px] text-muted tabular-nums"
+          :title="t('appTitle')"
+        >
+          PineDrop v{{ store.appVersion }}
+        </span>
+        <span v-else />
+        <div class="flex shrink-0 justify-end gap-2">
+          <Button variant="outline" @click="store.settingsOpen = false">
+            {{ feedback?.type === 'ok' ? t('close') : t('cancel') }}
+          </Button>
+          <Button :disabled="saving" @click="save">
+            {{ saving ? t('saving') : dirChanged && migrateExisting ? t('saveAndMigrate') : t('save') }}
+          </Button>
+        </div>
       </div>
     </div>
   </div>

@@ -8,6 +8,7 @@ import {
   ipcCaptureScreenshot,
   ipcChangeDownloadDir,
   ipcClearMessages,
+  ipcGetAppVersion,
   ipcGetAutostartEnabled,
   ipcGetDirectConnectUri,
   ipcGetPreferences,
@@ -135,6 +136,7 @@ function hydrateMessage(msg: ChatMessage): ChatMessage {
 export const useAppStore = defineStore('app', () => {
   const ready = ref(false)
   const inTauri = ref(isTauriRuntime())
+  const appVersion = ref<string | null>(null)
   const theme = ref<'light' | 'dark'>(
     typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
       ? 'dark'
@@ -453,6 +455,7 @@ export const useAppStore = defineStore('app', () => {
     setLocale(locale.value)
     applyTheme(theme.value)
     profile.value = await ipcGetProfile()
+    appVersion.value = await ipcGetAppVersion()
     const prefs = await ipcGetPreferences()
     autoAcceptFromTrusted.value = prefs.auto_accept_from_trusted
     notifyEnabled.value = prefs.notify_enabled
@@ -1110,6 +1113,7 @@ export const useAppStore = defineStore('app', () => {
   return {
     ready,
     inTauri,
+    appVersion,
     theme,
     profile,
     autoAcceptFromTrusted,
