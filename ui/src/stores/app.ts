@@ -11,6 +11,7 @@ import {
   ipcGetAppVersion,
   ipcGetAutostartEnabled,
   ipcGetDirectConnectUri,
+  ipcGetMcpPolicy,
   ipcGetPreferences,
   ipcGetProfile,
   ipcGetRelayConfig,
@@ -40,6 +41,7 @@ import {
   ipcSendText,
   ipcSetAutoAcceptFromTrusted,
   ipcSetAutostartEnabled,
+  ipcSetMcpPolicy,
   ipcSetPreferences,
   ipcSetRelayConfig,
   ipcSetTrayUnreadCount,
@@ -76,6 +78,8 @@ import {
 import type {
   ChatMessage,
   LocalProfile,
+  McpPolicy,
+  McpPolicyStatus,
   PairingChallenge,
   PeerInfo,
   RelayConfig,
@@ -172,6 +176,17 @@ export const useAppStore = defineStore('app', () => {
     mode: 'lan_only',
     relay_urls: [],
     auth_token: null,
+  })
+  const mcpPolicy = ref<McpPolicyStatus>({
+    policy: {
+      enabled: true,
+      allow_read: true,
+      allow_send_text: true,
+      allow_send_files: true,
+      allow_receive_files: true,
+      allow_manage: true,
+    },
+    server_binary: null,
   })
 
   const peers = ref<PeerInfo[]>([])
@@ -476,6 +491,7 @@ export const useAppStore = defineStore('app', () => {
     nudgeShortcut.value = prefs.nudge_shortcut ?? DEFAULT_NUDGE_SHORTCUT
     autostartEnabled.value = await ipcGetAutostartEnabled()
     relayConfig.value = await ipcGetRelayConfig()
+    mcpPolicy.value = await ipcGetMcpPolicy()
     webdropStatus.value = await ipcWebDropStatus()
     peers.value = await ipcListPeers()
 
@@ -1093,6 +1109,10 @@ export const useAppStore = defineStore('app', () => {
     relayConfig.value = await ipcSetRelayConfig(cfg)
   }
 
+  async function saveMcpPolicy(policy: McpPolicy) {
+    mcpPolicy.value = await ipcSetMcpPolicy(policy)
+  }
+
   async function toggleWebDrop() {
     if (webdropStatus.value.running) {
       webdropStatus.value = await ipcStopWebDrop()
@@ -1135,6 +1155,7 @@ export const useAppStore = defineStore('app', () => {
     nudgeShortcut,
     autostartEnabled,
     relayConfig,
+    mcpPolicy,
     peers,
     refreshingPeers,
     searchQuery,
@@ -1217,6 +1238,7 @@ export const useAppStore = defineStore('app', () => {
     savePreferences,
     saveAutostart,
     saveRelayConfig,
+    saveMcpPolicy,
     toggleWebDrop,
     testNotificationAndSound,
     openDownloadDir,

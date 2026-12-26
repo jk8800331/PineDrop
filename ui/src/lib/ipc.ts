@@ -604,6 +604,49 @@ export async function ipcSetRelayConfig(
   return relay
 }
 
+const MCP_POLICY_STORAGE_KEY = 'pinedrop-preview-mcp-policy'
+
+const DEFAULT_MCP_POLICY: import('./types').McpPolicy = {
+  enabled: true,
+  allow_read: true,
+  allow_send_text: true,
+  allow_send_files: true,
+  allow_receive_files: true,
+  allow_manage: true,
+}
+
+export async function ipcGetMcpPolicy(): Promise<import('./types').McpPolicyStatus> {
+  if (isTauriRuntime()) {
+    return invoke('get_mcp_policy')
+  }
+  let policy = DEFAULT_MCP_POLICY
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(MCP_POLICY_STORAGE_KEY)
+      if (raw) policy = { ...DEFAULT_MCP_POLICY, ...(JSON.parse(raw) as Partial<typeof policy>) }
+    } catch {
+      // ignore invalid cached policy
+    }
+  }
+  return { policy, server_binary: null }
+}
+
+export async function ipcSetMcpPolicy(
+  policy: import('./types').McpPolicy,
+): Promise<import('./types').McpPolicyStatus> {
+  if (isTauriRuntime()) {
+    return invoke('set_mcp_policy', { policy })
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(MCP_POLICY_STORAGE_KEY, JSON.stringify(policy))
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return { policy, server_binary: null }
+}
+
 export async function ipcGetAutostartEnabled(): Promise<boolean> {
   if (isTauriRuntime()) {
     return invoke<boolean>('get_autostart_enabled')

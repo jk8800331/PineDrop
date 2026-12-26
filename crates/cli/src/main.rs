@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use lan_im_core::{next_event, AppConfig, CoreEngine, CoreEvent, PeerInfo, TransferStatus};
+use lan_im_core::mcp_policy::mcp_policy_path;
+use lan_im_core::{
+    next_event, AppConfig, CoreEngine, CoreEvent, McpPolicyStatus, PeerInfo, TransferStatus,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -107,18 +110,26 @@ async fn main() -> Result<()> {
         .ok();
 
     let cli = Cli::parse();
+
+    // The MCP server starts the engine itself, and only once the policy allows a tool call.
+    if let Commands::Mcp = cli.command {
+        return mcp::run_stdio_server().await;
+    }
+
     let engine = CoreEngine::init(AppConfig::default()).await?;
 
     match cli.command {
         Commands::Status => {
             let profile = engine.get_profile().await;
             let prefs = engine.get_preferences().await;
+            let mcp = McpPolicyStatus::load();
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "profile": profile,
                         "preferences": prefs,
+                        "mcp": mcp,
                     }))?
                 );
             } else {
@@ -127,6 +138,15 @@ async fn main() -> Result<()> {
                 println!("  指纹      : {}", profile.fingerprint);
                 println!("  EndpointId: {}", profile.endpoint_id);
                 println!("  保存目录  : {}", profile.download_dir.display());
+                println!(
+                    "  MCP 服务  : {}（策略文件 {}）",
+                    if mcp.policy.enabled {
+                        "开启"
+                    } else {
+                        "关闭"
+                    },
+                    mcp_policy_path().display()
+                );
             }
         }
         Commands::Peers { wait } => {
@@ -319,9 +339,8 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Mcp => {
-            mcp::run_stdio_server(engine.clone()).await?;
-        }
+        // Handled before the engine is created, see the top of `main`.
+        Commands::Mcp => unreachable!("MCP server returns before the engine starts"),
     }
 
     engine.shutdown().await;
