@@ -2119,3 +2119,51 @@ pub fn now_epoch_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
+/// Next engine event for a bridge/CLI consumer of the broadcast channel. A consumer that fell
+/// behind gets `Lagged` once but stays usable, so skip it instead of ending the stream.
+pub async fn next_event(rx: &mut broadcast::Receiver<CoreEvent>) -> Option<CoreEvent> {
+    loop {
+        match rx.recv().await {
+            Ok(event) => return Some(event),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(
+                    skipped,
+                    "core event receiver lagged behind; missed events skipped"
+                );
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn offline_peer(rx: &mut broadcast::Receiver<CoreEvent>) -> Option<String> {
+        match next_event(rx).await {
+            Some(CoreEvent::PeerOffline { endpoint_id }) => Some(endpoint_id),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn next_event_skips_lag_and_ends_only_when_closed() {
+        let (tx, mut rx) = broadcast::channel(2);
+        for name in ["a", "b", "c", "d", "e"] {
+            let _ = tx.send(CoreEvent::PeerOffline {
+                endpoint_id: name.to_string(),
+            });
+        }
+        // The receiver only kept the newest two events; it must keep working rather than end.
+        assert_eq!(offline_peer(&mut rx).await.as_deref(), Some("d"));
+        assert_eq!(offline_peer(&mut rx).await.as_deref(), Some("e"));
+        let _ = tx.send(CoreEvent::PeerOffline {
+            endpoint_id: "fresh".into(),
+        });
+        assert_eq!(offline_peer(&mut rx).await.as_deref(), Some("fresh"));
+        drop(tx);
+        assert!(next_event(&mut rx).await.is_none());
+    }
+}

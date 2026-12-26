@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use lan_im_core::{AppConfig, CoreEngine, CoreEvent, PeerInfo, TransferStatus};
+use lan_im_core::{next_event, AppConfig, CoreEngine, CoreEvent, PeerInfo, TransferStatus};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -262,10 +262,10 @@ async fn main() -> Result<()> {
                 let maybe_event = if has_timeout {
                     tokio::select! {
                         _ = &mut sleep => None,
-                        res = rx.recv() => res.ok(),
+                        ev = next_event(&mut rx) => ev,
                     }
                 } else {
-                    rx.recv().await.ok()
+                    next_event(&mut rx).await
                 };
                 let Some(event) = maybe_event else {
                     break;
