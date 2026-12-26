@@ -199,10 +199,27 @@ async fn list_transfers(
     state: State<'_, AppState>,
     peer_id: Option<String>,
     limit: Option<i64>,
+    include_cleared: Option<bool>,
 ) -> Result<Vec<StoredTransfer>, String> {
     state
         .engine
-        .list_transfers(peer_id.as_deref(), limit.unwrap_or(200))
+        .list_transfers(
+            peer_id.as_deref(),
+            limit.unwrap_or(200),
+            include_cleared.unwrap_or(false),
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_transfers_from_queue(
+    state: State<'_, AppState>,
+    task_ids: Vec<String>,
+) -> Result<u64, String> {
+    state
+        .engine
+        .clear_transfers_from_queue(&task_ids)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1033,6 +1050,7 @@ pub fn run() {
             search_messages,
             clear_messages,
             list_transfers,
+            clear_transfers_from_queue,
             send_text,
             send_nudge,
             trigger_window_shake,

@@ -310,12 +310,21 @@ impl CoreEngine {
         self.store.clear_messages(peer_id).await
     }
 
+    /// `include_cleared` keeps records the user removed from the transfer queue, for callers
+    /// that resolve chat attachments.
     pub async fn list_transfers(
         &self,
         peer_id: Option<&str>,
         limit: i64,
+        include_cleared: bool,
     ) -> Result<Vec<StoredTransfer>> {
-        self.store.list_transfers(peer_id, limit).await
+        self.store
+            .list_transfers(peer_id, limit, include_cleared)
+            .await
+    }
+
+    pub async fn clear_transfers_from_queue(&self, task_ids: &[String]) -> Result<u64> {
+        self.store.mark_transfers_cleared(task_ids).await
     }
 
     /// Check whether a local path is safe to read as an inline image preview thumbnail.

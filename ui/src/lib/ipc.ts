@@ -313,11 +313,13 @@ export async function ipcSendNudge(peerId: string): Promise<ChatMessage> {
 export async function ipcListTransfers(
   peerId?: string | null,
   limit = 200,
+  includeCleared = false,
 ): Promise<StoredTransfer[]> {
   if (isTauriRuntime()) {
     return invoke<StoredTransfer[]>('list_transfers', {
       peerId: peerId ?? null,
       limit,
+      includeCleared,
     })
   }
   return [
@@ -334,6 +336,14 @@ export async function ipcListTransfers(
       updated_at_ms: Date.now() - 580_000,
     },
   ]
+}
+
+/** Hide finished transfers from the queue for good; the records stay for chat attachments. */
+export async function ipcClearTransfersFromQueue(taskIds: string[]): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>('clear_transfers_from_queue', { taskIds })
+  }
+  return taskIds.length
 }
 
 export async function ipcTriggerWindowShake(): Promise<void> {

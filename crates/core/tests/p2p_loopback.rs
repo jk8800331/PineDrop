@@ -171,7 +171,7 @@ async fn real_iroh_pair_chat_and_file_transfer_loopback() {
 
     // 4. Verify transfer history persistence in SQLite for both peers.
     let bob_transfers = bob
-        .list_transfers(Some(&alice_id), 20)
+        .list_transfers(Some(&alice_id), 20, false)
         .await
         .expect("bob list_transfers");
     assert!(
@@ -182,8 +182,28 @@ async fn real_iroh_pair_chat_and_file_transfer_loopback() {
         }),
         "expected completed transfer {offered_task_id}, got: {bob_transfers:?}"
     );
+    // 4b. Clearing a finished transfer from the queue survives in SQLite: the queue no longer
+    // lists it, while chat attachment lookups (include_cleared) still find the record.
+    let cleared = bob
+        .clear_transfers_from_queue(std::slice::from_ref(&offered_task_id))
+        .await
+        .expect("bob clear_transfers_from_queue");
+    assert_eq!(cleared, 1);
+    assert!(!bob
+        .list_transfers(Some(&alice_id), 20, false)
+        .await
+        .expect("bob list_transfers")
+        .iter()
+        .any(|tr| tr.task_id == offered_task_id));
+    assert!(bob
+        .list_transfers(Some(&alice_id), 20, true)
+        .await
+        .expect("bob list_transfers including cleared")
+        .iter()
+        .any(|tr| tr.task_id == offered_task_id && tr.saved_path.is_some()));
+
     let alice_transfers = alice
-        .list_transfers(Some(&bob_id), 20)
+        .list_transfers(Some(&bob_id), 20, false)
         .await
         .expect("alice list_transfers");
     assert!(alice_transfers
