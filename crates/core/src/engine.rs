@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -166,6 +167,13 @@ pub enum CoreEvent {
     PeerOffline {
         endpoint_id: String,
     },
+    /// Every discovery beacon to the LAN failed, e.g. the OS denied local
+    /// network access. Chat and transfers to LAN peers will fail too.
+    LanAccessBlocked {
+        reason: String,
+    },
+    /// Discovery beacons reach the LAN again after a `LanAccessBlocked`.
+    LanAccessRestored,
     PairRequested(PairingChallenge),
     PairUpdated {
         endpoint_id: String,
@@ -208,6 +216,8 @@ pub struct CoreEngine {
     node: IrohNode,
     discovery_sock: Arc<RwLock<Option<Arc<tokio::net::UdpSocket>>>>,
     events: broadcast::Sender<CoreEvent>,
+    /// True while the last beacon burst could not reach the LAN; flipped only on change.
+    lan_access_blocked: Arc<AtomicBool>,
 }
 
 impl CoreEngine {
@@ -313,6 +323,7 @@ impl CoreEngine {
             node,
             discovery_sock: Arc::new(RwLock::new(None)),
             events,
+            lan_access_blocked: Arc::new(AtomicBool::new(false)),
         };
 
         engine.spawn_background_tasks(enable_udp_discovery);
@@ -565,7 +576,7 @@ impl CoreEngine {
                                 presence: profile.presence,
                                 status_text: profile.status_text,
                             };
-                            send_beacon(&tx_sock, &beacon).await;
+                            tx_engine.report_lan_access(send_beacon(&tx_sock, &beacon).await);
                         }
                     });
 
@@ -621,6 +632,27 @@ impl CoreEngine {
                 }
             }
         });
+    }
+
+    /// Log a change of LAN reachability and tell the UI, so a denied local
+    /// network permission is reported instead of silently showing peers offline.
+    fn report_lan_access(&self, blocked: Option<std::io::Error>) {
+        let now_blocked = blocked.is_some();
+        if self.lan_access_blocked.swap(now_blocked, Ordering::SeqCst) == now_blocked {
+            return;
+        }
+        match blocked {
+            Some(err) => {
+                tracing::warn!(%err, "discovery beacons cannot reach the LAN");
+                let _ = self.events.send(CoreEvent::LanAccessBlocked {
+                    reason: err.to_string(),
+                });
+            }
+            None => {
+                tracing::info!("discovery beacons reach the LAN again");
+                let _ = self.events.send(CoreEvent::LanAccessRestored);
+            }
+        }
     }
 
     async fn on_beacon_received(&self, discovered: crate::network::DiscoveredPeer) {
@@ -1892,13 +1924,13 @@ impl CoreEngine {
             .collect();
 
         if let Some(sock) = self.discovery_sock.read().await.clone() {
-            send_beacon(&sock, &beacon).await;
+            self.report_lan_access(send_beacon(&sock, &beacon).await);
             for ip in known_ips {
                 send_beacon_to(&sock, &beacon, ip).await;
             }
         } else if let Ok(tmp) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
             let _ = tmp.set_broadcast(true);
-            send_beacon(&tmp, &beacon).await;
+            self.report_lan_access(send_beacon(&tmp, &beacon).await);
             for ip in known_ips {
                 send_beacon_to(&tmp, &beacon, ip).await;
             }
