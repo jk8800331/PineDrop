@@ -54,6 +54,8 @@ export type CoreEvent =
   | { type: 'peer_discovered'; payload: PeerInfo }
   | { type: 'peer_updated'; payload: PeerInfo }
   | { type: 'peer_offline'; payload: { endpoint_id: string } }
+  | { type: 'lan_access_blocked'; payload: { reason: string } }
+  | { type: 'lan_access_restored'; payload: null }
   | { type: 'pair_requested'; payload: PairingChallenge }
   | { type: 'pair_updated'; payload: { endpoint_id: string; trust_state: TrustState } }
   | { type: 'message_received'; payload: ChatMessage }

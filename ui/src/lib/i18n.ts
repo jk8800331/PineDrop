@@ -19,6 +19,9 @@ const messages = {
     refreshPeers: '刷新局域网设备',
     pending: '待确认',
     offline: '离线',
+    lanAccessBlocked:
+      '无法向局域网发送数据（{reason}），其他设备会把你显示为离线。请在系统设置中允许 PineDrop 访问“本地网络”，或检查防火墙。',
+    lanAccessRestored: '已恢复访问局域网',
     noDevicesMatch: '未匹配到局域网设备',
     fingerprint: '指纹',
     runtimeNative: '原生',
@@ -262,6 +265,9 @@ const messages = {
     refreshPeers: 'Refresh LAN devices',
     pending: 'Pending',
     offline: 'Offline',
+    lanAccessBlocked:
+      'Cannot send to the LAN ({reason}); other devices will show you as offline. Allow PineDrop in Local Network privacy settings or check your firewall.',
+    lanAccessRestored: 'LAN access restored',
     noDevicesMatch: 'No LAN devices found',
     fingerprint: 'ID',
     runtimeNative: 'Native',

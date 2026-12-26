@@ -336,6 +336,12 @@ export const useAppStore = defineStore('app', () => {
         if (peer) peer.online = false
         break
       }
+      case 'lan_access_blocked':
+        showToast(t('lanAccessBlocked', { reason: event.payload.reason }), 'error', 12000)
+        break
+      case 'lan_access_restored':
+        showToast(t('lanAccessRestored'), 'info', 4000)
+        break
       case 'pair_requested':
         activeChallenge.value = event.payload
         if (soundEnabled.value) playPairSound()

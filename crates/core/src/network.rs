@@ -150,9 +150,13 @@ pub fn bind_discovery_socket() -> Result<UdpSocket> {
 /// Broadcast a `DiscoveryBeacon` to multicast (explicitly per physical LAN
 /// interface), subnet directed broadcasts, limited broadcast, and localhost
 /// loopback (so two local instances on the same PC discover each other).
-pub async fn send_beacon(socket: &UdpSocket, beacon: &DiscoveryBeacon) {
+/// Returns the error of the last LAN send when the burst attempted to reach the
+/// LAN and every attempt failed (`None` when at least one got through). All
+/// attempts failing with `HostUnreachable` on macOS means the "Local Network"
+/// permission was denied, which also blocks QUIC to LAN peers.
+pub async fn send_beacon(socket: &UdpSocket, beacon: &DiscoveryBeacon) -> Option<std::io::Error> {
     let Ok(payload) = serde_json::to_vec(beacon) else {
-        return;
+        return None;
     };
     let mcast: Ipv4Addr = DISCOVERY_MULTICAST_ADDR
         .parse()
@@ -160,32 +164,78 @@ pub async fn send_beacon(socket: &UdpSocket, beacon: &DiscoveryBeacon) {
     let mcast_target = SocketAddr::V4(SocketAddrV4::new(mcast, DISCOVERY_PORT));
     let targets = list_lan_discovery_targets();
     let mut sent_directed = HashSet::new();
+    let mut lan_sends = BeaconSendStats::default();
 
     if targets.is_empty() {
-        let _ = socket.send_to(&payload, mcast_target).await;
+        lan_sends.record(socket.send_to(&payload, mcast_target).await);
     } else {
         let sock_ref = SockRef::from(socket);
         for target in &targets {
             // Re-ensure membership after sleep/wake or interface reconnects.
             let _ = sock_ref.join_multicast_v4(&mcast, &target.ip);
             if sock_ref.set_multicast_if_v4(&target.ip).is_ok() {
-                let _ = socket.send_to(&payload, mcast_target).await;
+                lan_sends.record(socket.send_to(&payload, mcast_target).await);
             }
             if let Some(bcast) = target.broadcast {
                 if sent_directed.insert(bcast) {
                     let bcast_target = SocketAddr::V4(SocketAddrV4::new(bcast, DISCOVERY_PORT));
-                    let _ = socket.send_to(&payload, bcast_target).await;
+                    lan_sends.record(socket.send_to(&payload, bcast_target).await);
                 }
             }
         }
     }
 
+    // Limited broadcast is a LAN send; loopback only serves local instances.
     let fallback_targets = [
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT)),
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, DISCOVERY_PORT)),
+        (
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT)),
+            true,
+        ),
+        (
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, DISCOVERY_PORT)),
+            false,
+        ),
     ];
-    for target in fallback_targets {
-        let _ = socket.send_to(&payload, target).await;
+    for (target, is_lan) in fallback_targets {
+        let res = socket.send_to(&payload, target).await;
+        if is_lan {
+            lan_sends.record(res);
+        } else {
+            tracing::debug!(
+                ?target,
+                err = res.err().map(|e| e.to_string()),
+                "loopback beacon send failed"
+            );
+        }
+    }
+    lan_sends.blocked_error()
+}
+
+/// Outcome of the LAN-directed sends inside one beacon burst.
+#[derive(Default)]
+struct BeaconSendStats {
+    attempted: usize,
+    failed: usize,
+    last_error: Option<std::io::Error>,
+}
+
+impl BeaconSendStats {
+    fn record(&mut self, res: std::io::Result<usize>) {
+        self.attempted += 1;
+        if let Err(err) = res {
+            self.failed += 1;
+            self.last_error = Some(err);
+        }
+    }
+
+    /// `Some(err)` only when every LAN send failed, so a single flaky interface
+    /// or a filtered broadcast type never raises a false alarm.
+    fn blocked_error(self) -> Option<std::io::Error> {
+        if self.attempted > 0 && self.failed == self.attempted {
+            self.last_error
+        } else {
+            None
+        }
     }
 }
 
@@ -195,7 +245,9 @@ pub async fn send_beacon_to(socket: &UdpSocket, beacon: &DiscoveryBeacon, ip: Ip
         return;
     };
     let target = SocketAddr::new(ip, DISCOVERY_PORT);
-    let _ = socket.send_to(&payload, target).await;
+    if let Err(err) = socket.send_to(&payload, target).await {
+        tracing::debug!(%target, %err, "unicast beacon probe failed");
+    }
 }
 
 /// Selectable local IPv4 address with interface metadata for QR drop and manual connect.
