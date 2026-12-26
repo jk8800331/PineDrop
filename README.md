@@ -94,7 +94,7 @@ pinedrop peers --wait 3 --json
 pinedrop send-file "林工的 MacBook Pro" ./report.pdf --wait --json
 ```
 
-在 MCP 客户端中将 `pinedrop mcp` 配置为 stdio 服务即可让本地 Agent 直接调用局域网消息与文件传输工具，完整配置见 [docs/agent-mcp.md](docs/agent-mcp.md)。
+在 MCP 客户端中将 `pinedrop mcp` 配置为 stdio 服务即可让本地 Agent 直接调用局域网消息与文件传输工具，完整配置见 [docs/agent-mcp.md](docs/agent-mcp.md)。桌面端 **设置 → AI Agent 接入（MCP）** 提供总开关与分项权限（读状态 / 发文字 / 发文件 / 收文件 / 配对与目录），保存后对本机所有 Agent 立即生效。
 
 ## macOS 说明
 

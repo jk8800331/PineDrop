@@ -1,23 +1,32 @@
 //! Minimal, dependency-free Model Context Protocol (MCP) server over stdio (JSON-RPC 2.0).
 //!
-//! Works directly with Claude Desktop, Cursor, Antigravity, OpenCode, Windsurf, etc.
+//! Works directly with Claude Desktop, Cursor, Antigravity, OpenCode, Windsurf, etc. Every
+//! request is checked against the machine-wide `McpPolicy` edited in the desktop settings.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
-use lan_im_core::CoreEngine;
+use lan_im_core::mcp_policy::{load_mcp_policy, mcp_policy_path, McpPolicy};
+use lan_im_core::{AppConfig, CoreEngine};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::OnceCell;
 
 use crate::resolve_peer;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-pub async fn run_stdio_server(engine: CoreEngine) -> Result<()> {
+/// Serve MCP over stdio until stdin closes.
+///
+/// The policy is re-read for every request, so flipping a switch in the desktop settings takes
+/// effect while agents are connected. The engine only starts once a tool call is actually
+/// permitted: a disabled server never touches the network or a profile database.
+pub async fn run_stdio_server() -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
+    let engine = OnceCell::const_new();
 
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
@@ -37,9 +46,14 @@ pub async fn run_stdio_server(engine: CoreEngine) -> Result<()> {
             }
         };
 
-        if let Some(resp) = handle_rpc(&engine, &req).await {
+        let policy = load_mcp_policy(&mcp_policy_path());
+        if let Some(resp) = handle_rpc(&engine, &req, &policy).await {
             write_json_line(&mut stdout, &resp).await?;
         }
+    }
+
+    if let Some(engine) = engine.into_inner() {
+        engine.shutdown().await;
     }
     Ok(())
 }
@@ -56,7 +70,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "pinedrop_status",
-            "description": "Get local PineDrop device profile, EndpointId, fingerprint, download directory, and preferences.",
+            "description": "Get local PineDrop device profile, EndpointId, fingerprint, download directory, preferences, and MCP policy.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -167,44 +181,77 @@ fn tool_definitions() -> Value {
     ])
 }
 
-async fn handle_rpc(engine: &CoreEngine, req: &Value) -> Option<Value> {
+async fn handle_rpc(
+    engine: &OnceCell<CoreEngine>,
+    req: &Value,
+    policy: &McpPolicy,
+) -> Option<Value> {
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let id = req.get("id").cloned();
-
     // JSON-RPC notifications have no `id` and expect no response.
-    if id.is_none() {
-        return None;
-    }
-    let id = id.unwrap_or(Value::Null);
+    let id = req.get("id").cloned()?;
 
     match method {
-        "initialize" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "pinedrop-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
+        "initialize" => Some(if policy.enabled {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "pinedrop-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
-            }
-        })),
+            })
+        } else {
+            // Say why instead of failing silently, so the agent can tell its user.
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": McpPolicy::disabled_message() }
+            })
+        }),
         "ping" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {}
         })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "tools": tool_definitions() }
-        })),
+        "tools/list" => {
+            // Tools the policy denies are hidden rather than offered and then refused.
+            let tools: Vec<Value> = tool_definitions()
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tool| {
+                    tool.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|name| policy.check(name).is_ok())
+                })
+                .collect();
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            }))
+        }
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let result = call_tool(engine, tool_name, &args).await;
+            let result = match policy.check(tool_name) {
+                Ok(()) => {
+                    match engine
+                        .get_or_try_init(|| CoreEngine::init(AppConfig::default()))
+                        .await
+                    {
+                        Ok(engine) => call_tool(engine, tool_name, &args, policy).await,
+                        Err(err) => Err(err),
+                    }
+                }
+                Err(message) => Err(anyhow::anyhow!(message)),
+            };
             let payload = match result {
                 Ok(val) => json!({
                     "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }],
@@ -229,11 +276,17 @@ async fn handle_rpc(engine: &CoreEngine, req: &Value) -> Option<Value> {
     }
 }
 
-async fn call_tool(engine: &CoreEngine, name: &str, args: &Value) -> Result<Value> {
+async fn call_tool(
+    engine: &CoreEngine,
+    name: &str,
+    args: &Value,
+    policy: &McpPolicy,
+) -> Result<Value> {
     match name {
         "pinedrop_status" => Ok(json!({
             "profile": engine.get_profile().await,
             "preferences": engine.get_preferences().await,
+            "mcp": policy,
         })),
         "pinedrop_list_peers" => {
             let wait = args
@@ -318,19 +371,133 @@ fn required_str(args: &Value, key: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Send `method` to a server whose engine has not been started yet.
+    async fn rpc(
+        engine: &'static OnceCell<CoreEngine>,
+        method: &str,
+        params: Value,
+        policy: &McpPolicy,
+    ) -> Value {
+        let req = match params {
+            Value::Null => json!({ "jsonrpc": "2.0", "id": 1, "method": method }),
+            params => json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+        };
+        handle_rpc(engine, &req, policy)
+            .await
+            .expect("a request with an id always gets a response")
+    }
+
+    fn tool_names(reply: &Value) -> Vec<&str> {
+        reply["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect()
+    }
+
     #[test]
     fn tool_definitions_are_valid_schemas() {
         let tools = tool_definitions();
         let arr = tools.as_array().expect("tools must be array");
         assert!(arr.len() >= 8);
         for tool in arr {
-            assert!(tool.get("name").and_then(|v| v.as_str()).is_some());
+            let name = tool
+                .get("name")
+                .and_then(|v| v.as_str())
+                .expect("tool has a name");
             assert_eq!(
                 tool.get("inputSchema")
                     .and_then(|s| s.get("type"))
                     .and_then(|v| v.as_str()),
                 Some("object")
             );
+            // A tool outside every capability would silently bypass the MCP policy.
+            assert!(
+                McpPolicy::capability_of(name).is_some(),
+                "{name} is not covered by the MCP policy"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_policy_refuses_every_request_without_starting_an_engine() {
+        static ENGINE: OnceCell<CoreEngine> = OnceCell::const_new();
+        let policy = McpPolicy {
+            enabled: false,
+            ..McpPolicy::default()
+        };
+
+        let init = rpc(&ENGINE, "initialize", Value::Null, &policy).await;
+        assert!(init.get("result").is_none());
+        assert!(init["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("disabled"));
+
+        let list = rpc(&ENGINE, "tools/list", Value::Null, &policy).await;
+        assert!(tool_names(&list).is_empty());
+
+        let call = rpc(
+            &ENGINE,
+            "tools/call",
+            json!({ "name": "pinedrop_send_files", "arguments": { "peer": "x", "paths": [] } }),
+            &policy,
+        )
+        .await;
+        assert_eq!(call["result"]["isError"], true);
+        assert!(
+            ENGINE.get().is_none(),
+            "a disabled server must not start an engine"
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_capability_hides_its_tools_and_blocks_its_calls() {
+        static ENGINE: OnceCell<CoreEngine> = OnceCell::const_new();
+        let policy = McpPolicy {
+            allow_send_files: false,
+            ..McpPolicy::default()
+        };
+
+        let list = rpc(&ENGINE, "tools/list", Value::Null, &policy).await;
+        let names = tool_names(&list);
+        assert!(!names.contains(&"pinedrop_send_files"));
+        assert!(names.contains(&"pinedrop_send_text"));
+
+        let call = rpc(
+            &ENGINE,
+            "tools/call",
+            json!({ "name": "pinedrop_send_files", "arguments": { "peer": "x", "paths": [] } }),
+            &policy,
+        )
+        .await;
+        assert_eq!(call["result"]["isError"], true);
+        assert!(call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pinedrop_send_files"));
+
+        // Unknown tools are refused before they could start an engine.
+        let unknown = rpc(
+            &ENGINE,
+            "tools/call",
+            json!({ "name": "pinedrop_format_disk", "arguments": {} }),
+            &policy,
+        )
+        .await;
+        assert_eq!(unknown["result"]["isError"], true);
+        assert!(ENGINE.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn notifications_are_ignored_even_when_disabled() {
+        static ENGINE: OnceCell<CoreEngine> = OnceCell::const_new();
+        let policy = McpPolicy {
+            enabled: false,
+            ..McpPolicy::default()
+        };
+        let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        assert!(handle_rpc(&ENGINE, &note, &policy).await.is_none());
     }
 }

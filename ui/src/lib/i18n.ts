@@ -232,6 +232,21 @@ const messages = {
     relayModeRelayOnly: '强制中转（RelayOnly）',
     relayUrlLabel: '自建 iroh-relay 地址',
     relayRestartHint: '中转模式修改将在下次重启客户端后生效，详见 deploy/README.md。',
+    mcpTitle: 'AI Agent 接入（MCP）',
+    mcpEnableTitle: '允许本机 AI Agent 调用 PineDrop',
+    mcpEnableDesc: '关闭后 pinedrop mcp 拒绝所有请求，且不启动网络引擎',
+    mcpAllowLabel: '允许 Agent 执行的操作',
+    mcpCapRead: '读取状态、设备列表与聊天记录',
+    mcpCapSendText: '发送文字消息',
+    mcpCapSendFiles: '发送文件',
+    mcpCapReceiveFiles: '接收 / 拒绝文件传输',
+    mcpCapManage: '发起配对、修改保存目录',
+    mcpScopeHint:
+      '对本机所有 pinedrop mcp 生效（含使用独立 PINEDROP_PROFILE 的 Agent），保存后立即生效，无需重启 Agent。',
+    mcpConfigLabel: 'MCP 客户端配置',
+    mcpCopyConfig: '复制配置',
+    mcpCliMissingHint:
+      '未找到 pinedrop 命令行，请先执行 cargo build --release -p pinedrop-cli 或将其加入 PATH。',
   },
   en: {
     appTitle: 'PineDrop — LAN Direct Transfer',
@@ -468,6 +483,21 @@ const messages = {
     relayModeRelayOnly: 'Force relay (RelayOnly)',
     relayUrlLabel: 'Self-hosted iroh-relay URL',
     relayRestartHint: 'Relay changes take effect after restarting PineDrop. See deploy/README.md.',
+    mcpTitle: 'AI Agent access (MCP)',
+    mcpEnableTitle: 'Let local AI agents drive PineDrop',
+    mcpEnableDesc: 'When off, pinedrop mcp refuses every request and never starts the network engine',
+    mcpAllowLabel: 'What agents may do',
+    mcpCapRead: 'Read status, peer list and chat history',
+    mcpCapSendText: 'Send text messages',
+    mcpCapSendFiles: 'Send files',
+    mcpCapReceiveFiles: 'Accept / reject file transfers',
+    mcpCapManage: 'Request pairing, change the download folder',
+    mcpScopeHint:
+      'Applies to every pinedrop mcp on this machine (including agents using their own PINEDROP_PROFILE) as soon as you save. Agents need no restart.',
+    mcpConfigLabel: 'MCP client configuration',
+    mcpCopyConfig: 'Copy',
+    mcpCliMissingHint:
+      'pinedrop CLI not found. Run cargo build --release -p pinedrop-cli or add it to PATH.',
   },
 } as const
 

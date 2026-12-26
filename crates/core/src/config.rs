@@ -87,16 +87,26 @@ impl AppConfig {
         PathBuf::from("Downloads")
     }
 
-    pub fn data_dir() -> PathBuf {
-        let base = ProjectDirs::from("com", "huisongyun", "PineDrop")
+    /// Per-user data root shared by every `PINEDROP_PROFILE`. Machine-wide state that must not
+    /// depend on the active profile, such as the MCP policy, lives here.
+    pub fn base_data_dir() -> PathBuf {
+        ProjectDirs::from("com", "huisongyun", "PineDrop")
             .map(|d| d.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".lan-im-data"));
-        // Allow running multiple isolated local profiles on one machine for testing.
-        if let Ok(profile) = std::env::var("PINEDROP_PROFILE") {
-            let clean = profile.trim();
-            if !clean.is_empty() {
-                return base.join("profiles").join(clean);
-            }
+            .unwrap_or_else(|| PathBuf::from(".lan-im-data"))
+    }
+
+    pub fn data_dir() -> PathBuf {
+        Self::data_dir_for(
+            Self::base_data_dir(),
+            std::env::var("PINEDROP_PROFILE").ok().as_deref(),
+        )
+    }
+
+    /// `PINEDROP_PROFILE` selects an isolated sub-directory, which allows running several
+    /// local identities on one machine (for testing or for AI agents).
+    fn data_dir_for(base: PathBuf, profile: Option<&str>) -> PathBuf {
+        if let Some(profile) = profile.map(str::trim).filter(|name| !name.is_empty()) {
+            return base.join("profiles").join(profile);
         }
         base
     }
@@ -143,4 +153,20 @@ fn current_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "我的设备".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_selects_an_isolated_subdirectory_only_when_set() {
+        let base = PathBuf::from("/base");
+        assert_eq!(AppConfig::data_dir_for(base.clone(), None), base);
+        assert_eq!(AppConfig::data_dir_for(base.clone(), Some("  ")), base);
+        assert_eq!(
+            AppConfig::data_dir_for(base.clone(), Some(" agent ")),
+            base.join("profiles").join("agent")
+        );
+    }
 }

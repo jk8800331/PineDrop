@@ -9,8 +9,8 @@ use lan_im_core::{
     network::list_local_ipv4_options,
     pairing::PairingChallenge,
     store::{StoredMessage, StoredTransfer},
-    DownloadDirChangeResult, LocalIpOption, LocalProfile, PeerInfo, RelayConfig, UserPreferences,
-    UserPresence, WebDropServer, WebDropStatus,
+    DownloadDirChangeResult, LocalIpOption, LocalProfile, McpPolicy, McpPolicyStatus, PeerInfo,
+    RelayConfig, UserPreferences, UserPresence, WebDropServer, WebDropStatus,
 };
 use serde::Serialize;
 use tauri::{
@@ -513,6 +513,23 @@ async fn set_relay_config(
     state
         .engine
         .set_relay_config(relay)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_mcp_policy(state: State<'_, AppState>) -> Result<McpPolicyStatus, String> {
+    Ok(state.engine.get_mcp_policy().await)
+}
+
+#[tauri::command]
+async fn set_mcp_policy(
+    state: State<'_, AppState>,
+    policy: McpPolicy,
+) -> Result<McpPolicyStatus, String> {
+    state
+        .engine
+        .set_mcp_policy(policy)
         .await
         .map_err(|e| e.to_string())
 }
@@ -1041,6 +1058,8 @@ pub fn run() {
             set_preferences,
             get_relay_config,
             set_relay_config,
+            get_mcp_policy,
+            set_mcp_policy,
             get_autostart_enabled,
             set_autostart_enabled,
             set_tray_unread_count,

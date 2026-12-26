@@ -1,9 +1,19 @@
 <script setup lang="ts">
-import { Bell, FolderOpen, Keyboard, RotateCcw, Server, Vibrate, Volume2, X } from 'lucide-vue-next'
+import {
+  Bell,
+  Bot,
+  FolderOpen,
+  Keyboard,
+  RotateCcw,
+  Server,
+  Vibrate,
+  Volume2,
+  X,
+} from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import Badge from '@/components/ui/Badge.vue'
 import Button from '@/components/ui/Button.vue'
-import { useI18n, type Locale } from '@/lib/i18n'
+import { useI18n, type Locale, type MessageKey } from '@/lib/i18n'
 import {
   DEFAULT_NUDGE_SHORTCUT,
   DEFAULT_SCREENSHOT_SHORTCUT,
@@ -11,7 +21,7 @@ import {
   recordShortcutFromEvent,
   type SendShortcutMode,
 } from '@/lib/shortcuts'
-import type { RelayModeConfig } from '@/lib/types'
+import type { McpPolicy, RelayModeConfig } from '@/lib/types'
 import { formatBytes } from '@/lib/utils'
 import { useAppStore } from '@/stores/app'
 
@@ -38,6 +48,54 @@ const saving = ref(false)
 const testing = ref(false)
 const feedback = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
 
+type McpCapabilityKey =
+  | 'allow_read'
+  | 'allow_send_text'
+  | 'allow_send_files'
+  | 'allow_receive_files'
+  | 'allow_manage'
+
+const mcpCapabilities: { key: McpCapabilityKey; label: MessageKey }[] = [
+  { key: 'allow_read', label: 'mcpCapRead' },
+  { key: 'allow_send_text', label: 'mcpCapSendText' },
+  { key: 'allow_send_files', label: 'mcpCapSendFiles' },
+  { key: 'allow_receive_files', label: 'mcpCapReceiveFiles' },
+  { key: 'allow_manage', label: 'mcpCapManage' },
+]
+
+function capabilityDrafts(policy: McpPolicy): Record<McpCapabilityKey, boolean> {
+  return {
+    allow_read: policy.allow_read,
+    allow_send_text: policy.allow_send_text,
+    allow_send_files: policy.allow_send_files,
+    allow_receive_files: policy.allow_receive_files,
+    allow_manage: policy.allow_manage,
+  }
+}
+
+const mcpEnabledDraft = ref(store.mcpPolicy.policy.enabled)
+const mcpCapDraft = ref<Record<McpCapabilityKey, boolean>>(capabilityDrafts(store.mcpPolicy.policy))
+const configCopied = ref(false)
+let configCopiedTimer: number | null = null
+
+// What an MCP client such as Claude Desktop or Cursor needs. Agents get their own profile so
+// they never share the identity of the running desktop app.
+const mcpClientConfig = computed(() =>
+  JSON.stringify(
+    {
+      mcpServers: {
+        pinedrop: {
+          command: store.mcpPolicy.server_binary || 'pinedrop',
+          args: ['mcp'],
+          env: { PINEDROP_PROFILE: 'agent' },
+        },
+      },
+    },
+    null,
+    2,
+  ),
+)
+
 const dirChanged = computed(
   () => dirDraft.value.trim() !== '' && dirDraft.value.trim() !== store.profile.download_dir,
 )
@@ -61,6 +119,8 @@ watch(
       autostartDraft.value = store.autostartEnabled
       relayModeDraft.value = store.relayConfig.mode
       relayUrlDraft.value = store.relayConfig.relay_urls[0] ?? ''
+      mcpEnabledDraft.value = store.mcpPolicy.policy.enabled
+      mcpCapDraft.value = capabilityDrafts(store.mcpPolicy.policy)
       migrateExisting.value = true
       feedback.value = null
     }
@@ -138,6 +198,22 @@ async function handleTestNotify() {
   }
 }
 
+async function copyMcpConfig() {
+  try {
+    await navigator.clipboard.writeText(mcpClientConfig.value)
+    configCopied.value = true
+    if (configCopiedTimer !== null) window.clearTimeout(configCopiedTimer)
+    configCopiedTimer = window.setTimeout(() => {
+      configCopied.value = false
+    }, 1600)
+  } catch (err) {
+    feedback.value = {
+      type: 'err',
+      text: err instanceof Error ? err.message : String(err),
+    }
+  }
+}
+
 async function save() {
   if (shortcutConflict.value) {
     feedback.value = { type: 'err', text: t('shortcutConflictError') }
@@ -165,6 +241,10 @@ async function save() {
       mode: relayModeDraft.value,
       relay_urls: relayUrlDraft.value.trim() ? [relayUrlDraft.value.trim()] : [],
       auth_token: null,
+    })
+    await store.saveMcpPolicy({
+      enabled: mcpEnabledDraft.value,
+      ...mcpCapDraft.value,
     })
 
     if (dirChanged.value) {
@@ -494,6 +574,65 @@ async function save() {
             class="h-4 w-4 accent-[var(--accent)] cursor-pointer"
           />
         </label>
+
+        <!-- AI Agent access through `pinedrop mcp` -->
+        <div class="space-y-2 rounded-xl border border-border bg-surface-elevated p-3">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2 text-xs font-medium">
+              <Bot class="h-3.5 w-3.5 text-accent" />
+              <span>{{ t('mcpTitle') }}</span>
+            </div>
+            <Badge variant="default">pinedrop mcp</Badge>
+          </div>
+
+          <label class="flex cursor-pointer items-center justify-between gap-3 pt-1 text-xs">
+            <div>
+              <div class="font-medium">{{ t('mcpEnableTitle') }}</div>
+              <div class="text-[11px] text-muted">{{ t('mcpEnableDesc') }}</div>
+            </div>
+            <input
+              v-model="mcpEnabledDraft"
+              type="checkbox"
+              class="h-4 w-4 shrink-0 accent-[var(--accent)] cursor-pointer"
+            />
+          </label>
+
+          <div
+            class="space-y-1 border-t border-border pt-2 text-xs"
+            :class="mcpEnabledDraft ? '' : 'opacity-50'"
+          >
+            <div class="text-[11px] text-muted">{{ t('mcpAllowLabel') }}</div>
+            <label
+              v-for="cap in mcpCapabilities"
+              :key="cap.key"
+              class="flex cursor-pointer items-center justify-between gap-3 py-0.5"
+            >
+              <span>{{ t(cap.label) }}</span>
+              <input
+                v-model="mcpCapDraft[cap.key]"
+                type="checkbox"
+                :disabled="!mcpEnabledDraft"
+                class="h-4 w-4 shrink-0 accent-[var(--accent)] cursor-pointer disabled:cursor-not-allowed"
+              />
+            </label>
+          </div>
+
+          <p class="text-[11px] leading-relaxed text-muted">{{ t('mcpScopeHint') }}</p>
+
+          <div class="border-t border-border pt-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] text-muted">{{ t('mcpConfigLabel') }}</span>
+              <Button variant="outline" size="sm" @click="copyMcpConfig">
+                {{ configCopied ? t('copiedMsg') : t('mcpCopyConfig') }}
+              </Button>
+            </div>
+            <pre
+              class="mt-1.5 max-h-28 overflow-auto rounded-md border border-border bg-surface px-2.5 py-2 font-mono text-[10px] leading-relaxed text-muted">{{ mcpClientConfig }}</pre>
+            <p v-if="!store.mcpPolicy.server_binary" class="mt-1 text-[11px] text-muted">
+              {{ t('mcpCliMissingHint') }}
+            </p>
+          </div>
+        </div>
 
         <!-- Configurable Self-hosted Relay Server Section -->
         <div class="space-y-2.5 rounded-xl border border-border bg-surface-elevated p-3.5">

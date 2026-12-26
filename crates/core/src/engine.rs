@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::config::{current_os, AppConfig, LocalProfile, UserPreferences};
+use crate::mcp_policy::{mcp_policy_path, save_mcp_policy, McpPolicy, McpPolicyStatus};
 use crate::network::{
     bind_discovery_socket, detect_local_ipv4, parse_beacon, read_ctrl_frame, read_file_header,
     read_file_trailer, send_beacon, send_beacon_to, write_ctrl_frame, write_file_header,
@@ -361,6 +362,24 @@ impl CoreEngine {
         let serialized = serde_json::to_string(&relay)?;
         self.store.set_setting("relay_config", &serialized).await?;
         Ok(relay)
+    }
+
+    /// Machine-wide policy for the `pinedrop mcp` AI agent service.
+    pub async fn get_mcp_policy(&self) -> McpPolicyStatus {
+        tokio::task::spawn_blocking(McpPolicyStatus::load)
+            .await
+            .unwrap_or(McpPolicyStatus {
+                policy: McpPolicy::default(),
+                server_binary: None,
+            })
+    }
+
+    pub async fn set_mcp_policy(&self, policy: McpPolicy) -> Result<McpPolicyStatus> {
+        tokio::task::spawn_blocking(move || {
+            save_mcp_policy(&mcp_policy_path(), &policy)?;
+            Ok(McpPolicyStatus::load())
+        })
+        .await?
     }
 
     /// Expose the local bound QUIC listening port.

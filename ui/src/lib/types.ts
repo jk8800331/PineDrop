@@ -17,6 +17,22 @@ export interface RelayConfig {
   auth_token: string | null
 }
 
+/** What local AI agents may do through `pinedrop mcp`. Shared by every profile on this machine. */
+export interface McpPolicy {
+  enabled: boolean
+  allow_read: boolean
+  allow_send_text: boolean
+  allow_send_files: boolean
+  allow_receive_files: boolean
+  allow_manage: boolean
+}
+
+export interface McpPolicyStatus {
+  policy: McpPolicy
+  /** Best guess at the `pinedrop` CLI, or null when none was found on this machine. */
+  server_binary: string | null
+}
+
 export interface LocalProfile {
   endpoint_id: string
   nickname: string
