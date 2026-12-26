@@ -348,33 +348,45 @@ async fn main() -> Result<()> {
 }
 
 /// Resolve a peer by exact EndpointId, prefix, fingerprint, or case-insensitive nickname.
+///
+/// A freshly started process has not received any beacon yet, and `list_peers`
+/// also returns persisted offline peers, so wait for the match to come online
+/// before falling back to an offline entry (still usable for local history).
 pub async fn resolve_peer(
     engine: &CoreEngine,
     query: &str,
-    wait_if_empty: Duration,
+    wait_if_offline: Duration,
 ) -> Result<PeerInfo> {
     let find = |peers: &[PeerInfo]| -> Option<PeerInfo> {
         let q = query.trim().to_lowercase();
+        let by_query = |p: &&PeerInfo| {
+            p.endpoint_id.to_lowercase() == q
+                || p.fingerprint.to_lowercase() == q
+                || p.nickname.to_lowercase() == q
+                || p.endpoint_id.to_lowercase().starts_with(&q)
+        };
         peers
             .iter()
-            .find(|p| p.endpoint_id.to_lowercase() == q)
-            .or_else(|| peers.iter().find(|p| p.fingerprint.to_lowercase() == q))
-            .or_else(|| peers.iter().find(|p| p.nickname.to_lowercase() == q))
-            .or_else(|| {
-                peers
-                    .iter()
-                    .find(|p| p.endpoint_id.to_lowercase().starts_with(&q))
-            })
+            .filter(|p| p.online)
+            .find(by_query)
+            .or_else(|| peers.iter().find(by_query))
             .cloned()
     };
 
     let peers = engine.list_peers().await;
-    if let Some(found) = find(&peers) {
+    if let Some(found) = find(&peers).filter(|p| p.online) {
         return Ok(found);
     }
-    if !wait_if_empty.is_zero() {
-        tokio::time::sleep(wait_if_empty).await;
-        let peers = engine.list_peers().await;
+    if !wait_if_offline.is_zero() {
+        // Beacons arrive every 2s; poll so a peer showing up early is used right away.
+        let deadline = tokio::time::Instant::now() + wait_if_offline;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let peers = engine.list_peers().await;
+            if let Some(found) = find(&peers).filter(|p| p.online) {
+                return Ok(found);
+            }
+        }
         if let Some(found) = find(&peers) {
             return Ok(found);
         }
