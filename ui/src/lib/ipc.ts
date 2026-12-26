@@ -95,6 +95,15 @@ export async function ipcGetProfile(): Promise<LocalProfile> {
   }
 }
 
+export async function ipcGetAppVersion(): Promise<string | null> {
+  if (!isTauriRuntime()) return null
+  try {
+    return await invoke<string>('get_app_version')
+  } catch {
+    return null
+  }
+}
+
 export async function ipcUpdateNickname(nickname: string): Promise<LocalProfile> {
   if (isTauriRuntime()) {
     return invoke<LocalProfile>('update_nickname', { nickname })

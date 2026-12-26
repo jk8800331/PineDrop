@@ -49,6 +49,12 @@ async fn get_profile(state: State<'_, AppState>) -> Result<LocalProfile, String>
     Ok(state.engine.get_profile().await)
 }
 
+/// App version declared in `tauri.conf.json` (the one installers and the OS report).
+#[tauri::command]
+async fn get_app_version(app: AppHandle) -> Result<String, String> {
+    Ok(app.package_info().version.to_string())
+}
+
 #[tauri::command]
 async fn update_nickname(
     state: State<'_, AppState>,
@@ -996,6 +1002,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_profile,
+            get_app_version,
             update_nickname,
             update_presence,
             list_peers,
