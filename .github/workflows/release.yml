@@ -82,6 +82,6 @@ jobs:
           tagName: v__VERSION__
           releaseName: "PineDrop v__VERSION__"
           releaseBody: "Windows 与 macOS（Apple Silicon / Intel）双平台局域网直连安装包。"
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: --target ${{ matrix.target }}
